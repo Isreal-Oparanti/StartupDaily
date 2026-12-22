@@ -1,5 +1,5 @@
 {
-  "note": "Channels the autopilot studies for Shorts that beat their usual views. Add a channel by its @handle (from its YouTube page address) and set enabled to true. reposts: true for channels that repost other people's clips (their long videos are never used as 'the original'); false for channels that cut Shorts from their own shows. Changes apply on the next run. 'simplifiedUpscps' was not found on YouTube: add its real @handle here.",
+  "note": "Channels the autopilot studies for Shorts that beat their usual views. Add a channel by its @handle (from its YouTube page address) and set enabled to true. reposts: true for channels that repost other people's clips (their long videos are never used as 'the original'); false for channels that cut Shorts from their own shows. Changes apply on the next run.",
   "channels": [
     {
       "handle": "@startupbell",
@@ -18,6 +18,12 @@
       "name": "20VC with Harry Stebbings",
       "enabled": true,
       "reposts": false
+    },
+    {
+      "handle": "@simplifiedupscpcs",
+      "name": "Simplified UPSC PCS",
+      "enabled": true,
+      "reposts": true
     }
   ]
 }
