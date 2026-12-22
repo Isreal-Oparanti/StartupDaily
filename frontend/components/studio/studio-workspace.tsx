@@ -9,6 +9,7 @@ import {
   Captions,
   Play,
   Download,
+  Eraser,
   UploadCloud,
   CheckCircle2,
   AlertCircle,
@@ -17,7 +18,6 @@ import {
   RefreshCw,
   ExternalLink,
   ClipboardPaste,
-  ArrowLeft,
   Tv,
   Calendar,
   X,
@@ -55,6 +55,7 @@ export function StudioWorkspace() {
   const [cropTop, setCropTop] = useState<number>(0);
   const [cropBottom, setCropBottom] = useState<number>(0);
   const [captions, setCaptions] = useState(false);
+  const [removeWatermark, setRemoveWatermark] = useState(true);
   const [autoSchedule, setAutoSchedule] = useState(false);
   const [loading, setLoading] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -81,7 +82,17 @@ export function StudioWorkspace() {
     postType: "schedule" as "schedule" | "draft" | "now",
   });
 
+  // Which optional services the backend has keys for (null until loaded).
+  const [services, setServices] = useState<{ gemini: boolean; postiz: boolean } | null>(null);
+
   const logsEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    fetch("/api/backend/studio/status")
+      .then((res) => (res.ok ? res.json() : null))
+      .then(setServices)
+      .catch(() => setServices(null));
+  }, []);
 
   // Auto-scroll logs
   useEffect(() => {
@@ -263,6 +274,7 @@ export function StudioWorkspace() {
       crop_bottom: Number(cropBottom) || 0,
       auto_crop: autoCrop,
       captions,
+      remove_watermark: removeWatermark,
       auto_schedule: autoSchedule,
     };
 
@@ -290,14 +302,15 @@ export function StudioWorkspace() {
   };
 
   const stages = [
-    { key: "downloading", label: "1. Downloading source clip (yt-dlp)" },
-    { key: "transcribing", label: "2. Transcribing verbatim audio (Whisper AI)" },
-    { key: "hook_generation", label: "3. Extracting viral founder hook (Gemini AI)" },
-    { key: "analyzing", label: "4. Auto-cropping watermark & fitting 9:16 canvas" },
-    { key: "rendering", label: "5. Compositing template & orange banner (FFmpeg)" },
-    ...(autoSchedule ? [{ key: "scheduling", label: "6. Auto-scheduling to Startup Daily YouTube (Postiz)" }] : []),
-    { key: "completed", label: autoSchedule ? "7. Short queued on YouTube" : "6. Short ready for preview" },
-  ];
+    { key: "downloading", label: "Downloading source clip (yt-dlp)" },
+    { key: "transcribing", label: "Transcribing verbatim audio (Whisper AI)" },
+    { key: "hook_generation", label: "Extracting viral founder hook (Gemini AI)" },
+    ...(removeWatermark ? [{ key: "watermark", label: "Finding & filling in watermarks (Gemini AI)" }] : []),
+    { key: "analyzing", label: "Isolating the footage & fitting 9:16 canvas" },
+    { key: "rendering", label: "Compositing template & orange banner (FFmpeg)" },
+    ...(autoSchedule ? [{ key: "scheduling", label: "Auto-scheduling to Startup Daily YouTube (Postiz)" }] : []),
+    { key: "completed", label: autoSchedule ? "Short queued on YouTube" : "Short ready for preview" },
+  ].map((stage, i) => ({ ...stage, label: `${i + 1}. ${stage.label}` }));
 
   const getStageIndex = (stageKey?: string) => {
     if (!stageKey) return -1;
@@ -317,14 +330,6 @@ export function StudioWorkspace() {
       <header className="sticky top-0 z-50 border-b border-zinc-800/80 bg-[#0c0c10]/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
-            <Link
-              href="/"
-              className="flex items-center gap-2 text-xs font-medium text-zinc-400 hover:text-white transition-colors"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              <span>Back to Crowscap</span>
-            </Link>
-            <span className="h-4 w-[1px] bg-zinc-800" />
             <div className="flex items-center gap-2.5">
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#FF6B00] shadow-md shadow-orange-500/20">
                 <Video className="h-4 w-4 text-white" />
@@ -336,14 +341,19 @@ export function StudioWorkspace() {
           </div>
 
           <div className="flex items-center gap-3">
-            <span className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-orange-500/10 px-3 py-1 text-xs font-semibold text-orange-400 border border-orange-500/20">
-              <span className="h-1.5 w-1.5 rounded-full bg-orange-400" />
-              Autonomous 9:16 Engine
-            </span>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-400 border border-emerald-500/20">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              Postiz Connected
-            </span>
+            <Link
+              href="/review"
+              className="rounded-lg px-3 py-1.5 text-xs font-semibold text-zinc-400 transition-colors hover:text-white"
+            >
+              Review queue
+            </Link>
+            <span className="rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-white">Make one by hand</span>
+            {services && (
+              <>
+                <ServiceBadge on={services.gemini} label="Gemini" />
+                <ServiceBadge on={services.postiz} label="Postiz" />
+              </>
+            )}
           </div>
         </div>
       </header>
@@ -527,6 +537,27 @@ export function StudioWorkspace() {
                     type="checkbox"
                     checked={captions}
                     onChange={(e) => setCaptions(e.target.checked)}
+                    className="h-4 w-4 rounded border-zinc-700 bg-zinc-800 text-[#FF6B00] focus:ring-[#FF6B00]"
+                  />
+                </div>
+
+                {/* Watermark Removal Toggle */}
+                <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+                  <div className="flex items-center gap-2.5">
+                    <Eraser className="h-4 w-4 text-[#FF6B00]" />
+                    <div>
+                      <p className="text-xs font-semibold text-zinc-200">
+                        Remove Watermarks
+                      </p>
+                      <p className="text-[11px] text-zinc-400">
+                        Gemini finds logos, handles &amp; URLs on the footage; they are filled in, never cropped.
+                      </p>
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={removeWatermark}
+                    onChange={(e) => setRemoveWatermark(e.target.checked)}
                     className="h-4 w-4 rounded border-zinc-700 bg-zinc-800 text-[#FF6B00] focus:ring-[#FF6B00]"
                   />
                 </div>
@@ -979,5 +1010,21 @@ export function StudioWorkspace() {
         </div>
       )}
     </div>
+  );
+}
+
+function ServiceBadge({ on, label }: { on: boolean; label: string }) {
+  return (
+    <span
+      title={on ? `${label} key found` : `Add the ${label} key to .env to turn this on`}
+      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border ${
+        on
+          ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+          : "bg-zinc-800/60 text-zinc-400 border-zinc-700"
+      }`}
+    >
+      <span className={`h-1.5 w-1.5 rounded-full ${on ? "bg-emerald-400" : "bg-zinc-500"}`} />
+      {label} {on ? "ready" : "off"}
+    </span>
   );
 }

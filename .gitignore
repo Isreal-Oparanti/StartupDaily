@@ -3,3 +3,10 @@ __pycache__/
 *.py[cod]
 .env
 .env.*
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+.pytest_cache/
+data/
+!.env.example

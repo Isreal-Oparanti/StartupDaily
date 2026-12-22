@@ -6,6 +6,7 @@ generates styled captions, and optionally schedules via Postiz.
 """
 
 import os
+import shutil
 import sys
 import argparse
 import subprocess
@@ -13,13 +14,17 @@ import tempfile
 import json
 from pathlib import Path
 from typing import Optional, Tuple, List
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 import numpy as np
 
 ASSETS_DIR = Path(__file__).parent / "assets"
 TEMPLATE_PATH = ASSETS_DIR / "template.png"
+LOGO_MARK_PATH = ASSETS_DIR / "logo_mark.png"  # built by make_logo_assets.py
 OUTPUT_DIR = Path(__file__).parent / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
+
+# YouTube is phasing out extraction without a JavaScript runtime; use Node when it is installed.
+YTDLP = ["yt-dlp", "--no-warnings"] + (["--js-runtimes", "node"] if shutil.which("node") else [])
 
 # 1080x1920 HD Shorts Geometry
 CANVAS_WIDTH = 1080
@@ -37,6 +42,12 @@ TITLE_BAR_HEIGHT = TITLE_BAR_BOTTOM - TITLE_BAR_TOP  # 148px
 TITLE_BAR_LEFT = 80
 TITLE_BAR_RIGHT = 860
 
+# Quality pass on the footage: a light denoise takes out compression blocks so they aren't
+# enlarged, Lanczos scales more sharply than the default, and contrast-adaptive sharpening
+# restores edges without halos. Measured on a 720p source: visibly crisper, ~1.7x encode time.
+ENHANCE_BEFORE_SCALE = "hqdn3d=1.5:1.5:6:6"
+ENHANCE_AFTER_SCALE = "cas=0.6"
+
 
 def get_font(size: int):
     """Finds a bold, punchy font available on the system."""
@@ -53,6 +64,35 @@ def get_font(size: int):
             except Exception:
                 continue
     return ImageFont.load_default()
+
+
+def fit_title_lines(title: str, max_w: float, max_h: float):
+    """Largest font that fits the title on one line, else on two balanced lines.
+
+    Long titles are shrunk and wrapped instead of running off the orange bar.
+    """
+    def height(font, n):
+        line_h = font.getbbox("HG")[3]
+        return line_h * n + int(line_h * 0.18) * (n - 1)
+
+    for size in range(44, 29, -2):
+        font = get_font(size)
+        if font.getlength(title) <= max_w and height(font, 1) <= max_h:
+            return [title], font
+
+    words = title.split()
+    if len(words) > 1:
+        # Split where the two lines are closest in width
+        font = get_font(40)
+        split = min(range(1, len(words)), key=lambda i: abs(
+            font.getlength(" ".join(words[:i])) - font.getlength(" ".join(words[i:]))))
+        lines = [" ".join(words[:split]), " ".join(words[split:])]
+        for size in range(40, 17, -2):
+            font = get_font(size)
+            if max(font.getlength(l) for l in lines) <= max_w and height(font, 2) <= max_h:
+                return lines, font
+
+    return [title], get_font(18)
 
 
 def generate_branded_overlay(title: str, output_path: str):
@@ -79,27 +119,18 @@ def generate_branded_overlay(title: str, output_path: str):
         draw = ImageDraw.Draw(overlay)
         title_clean = title.strip().upper()
 
-        # Dynamic font sizing to fit the orange bar
         target_w = TITLE_BAR_RIGHT - TITLE_BAR_LEFT
-        target_h = TITLE_BAR_HEIGHT
-        font_size = 44
-        font = get_font(font_size)
+        lines, font = fit_title_lines(title_clean, target_w * 0.88, TITLE_BAR_HEIGHT * 0.78)
 
-        while font_size > 22:
-            font = get_font(font_size)
-            bbox = font.getbbox(title_clean)
-            w = bbox[2] - bbox[0]
-            h = bbox[3] - bbox[1]
-            if w <= target_w * 0.88 and h <= target_h * 0.7:
-                break
-            font_size -= 2
-
-        # Center horizontally and vertically within the orange banner
-        x = TITLE_BAR_LEFT + (target_w - w) / 2
-        y = TITLE_BAR_TOP + (target_h - h) / 2 - bbox[1]
-
-        # Draw white title
-        draw.text((x, y), title_clean, fill="white", font=font)
+        # Center the block of lines horizontally and vertically within the orange banner
+        line_h = font.getbbox("HG")[3]
+        gap = int(line_h * 0.18)
+        block_h = line_h * len(lines) + gap * (len(lines) - 1)
+        y = TITLE_BAR_TOP + (TITLE_BAR_HEIGHT - block_h) / 2
+        for line in lines:
+            w = font.getlength(line)
+            draw.text((TITLE_BAR_LEFT + (target_w - w) / 2, y), line, fill="white", font=font)
+            y += line_h + gap
 
     overlay.save(output_path, format="PNG")
     return output_path
@@ -139,8 +170,7 @@ def download_source_video(url: str, output_path: str):
     last_error = ""
 
     for try_url in urls_to_try:
-        cmd = [
-            "yt-dlp",
+        cmd = YTDLP + [
             "--format", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
             "--merge-output-format", "mp4",
             "--output", output_path,
@@ -231,7 +261,8 @@ def update_ass_margin_v(ass_path: str, new_margin_v: int):
         print(f"[!] Could not update ASS MarginV: {e}")
 
 
-def transcribe_video_with_whisper(video_path: str, ass_path: Optional[str] = None, margin_v: int = 785) -> tuple[str, list]:
+def transcribe_video_with_whisper(video_path: str, ass_path: Optional[str] = None, margin_v: int = 785,
+                                  model_name: str = "base", initial_prompt: Optional[str] = None) -> tuple[str, list]:
     """
     Transcribes audio using Whisper AI with word-level timestamps.
     Returns (full_transcript_text, segments).
@@ -243,8 +274,10 @@ def transcribe_video_with_whisper(video_path: str, ass_path: Optional[str] = Non
     print("[*] Transcribing audio with Whisper AI (word-level sync)...")
     import whisper
 
-    model = whisper.load_model("base")
-    result = model.transcribe(video_path, word_timestamps=True, fp16=False)
+    # "base" is quick for the by-hand page; the autopilot uses "small.en", slower but it gets names
+    # and brands right. initial_prompt (e.g. the video titles) nudges the spelling of those names.
+    model = whisper.load_model(model_name)
+    result = model.transcribe(video_path, word_timestamps=True, fp16=False, initial_prompt=initial_prompt)
 
     segments = result.get("segments", [])
     full_text = " ".join([seg["text"].strip() for seg in segments if seg.get("text")]).strip()
@@ -296,6 +329,54 @@ def generate_subtitles_whisper(video_path: str, ass_path: str):
     transcribe_video_with_whisper(video_path, ass_path)
 
 
+def detect_moving_block(gray_frames: list) -> Optional[Tuple[int, int]]:
+    """
+    Rows of real footage change between frames; a still backdrop and added titles don't.
+    Returns (top, bottom) of the largest moving block, snapped outward to the footage's
+    rectangle edge when one is visible, or None if the movement fills the frame.
+    """
+    if len(gray_frames) < 4:
+        return None
+    stack = np.stack(gray_frames)
+    h = stack.shape[1]
+    row_motion = stack.std(axis=0).mean(axis=1)
+    row_motion = np.convolve(row_motion, np.ones(9) / 9, mode="same")
+    backdrop = float(np.median(row_motion))
+    moving = row_motion > max(2 * backdrop, backdrop + 1.5)
+
+    # Largest contiguous run of moving rows, bridging gaps of up to 2% of the height
+    runs, start, gap = [], None, 0
+    for y in range(h):
+        if moving[y]:
+            start = y if start is None else start
+            gap = 0
+        elif start is not None:
+            gap += 1
+            if gap > h * 0.02:
+                runs.append((start, y - gap))
+                start, gap = None, 0
+    if start is not None:
+        runs.append((start, h - 1 - gap))
+    if not runs:
+        return None
+    top, bot = max(runs, key=lambda r: r[1] - r[0])
+    if bot - top < h * 0.2 or bot - top > h * 0.85:
+        return None
+
+    # A footage rectangle has a sharp horizontal edge across nearly the full width in
+    # every frame. Snap to the strongest one within 25% of the height outside the block.
+    edge = (np.abs(np.diff(stack, axis=1)) > 12).mean(axis=2).min(axis=0)
+    reach = int(h * 0.25)
+    above = edge[max(0, top - reach):top + 1]
+    if above.size and above.max() > 0.6:
+        top = max(0, top - reach) + int(above.argmax()) + 1
+    below = edge[bot:min(h - 1, bot + reach)]
+    if below.size and below.max() > 0.6:
+        bot = bot + int(below.argmax())
+    print(f"[*] Footage found on a still backdrop: rows {top}-{bot} of {h}")
+    return top, bot
+
+
 def detect_video_bounds(video_path: str):
     """
     Analyzes sample frames across the video to detect the exact video boundaries.
@@ -312,10 +393,12 @@ def detect_video_bounds(video_path: str):
         dur = float([l.split('=')[1] for l in lines if l.startswith('duration=')][0])
 
         with tempfile.TemporaryDirectory() as td:
-            # Sample 4 frames across the clip to capture full active luminance envelope
-            timestamps = [dur * 0.15, dur * 0.35, dur * 0.65, dur * 0.85]
+            # Sample 10 frames across the clip: the luminance envelope finds black bars,
+            # the frame-to-frame changes find footage inside a still (non-black) backdrop.
+            timestamps = [dur * f for f in np.linspace(0.08, 0.92, 10)]
             max_row_mean = np.zeros(h)
             max_row_peak = np.zeros(h)
+            gray_frames = []
 
             for i, ts in enumerate(timestamps):
                 f_path = os.path.join(td, f"frame_{i}.png")
@@ -326,6 +409,7 @@ def detect_video_bounds(video_path: str):
                     row_peaks = arr.max(axis=(1, 2))
                     max_row_mean = np.maximum(max_row_mean, row_means)
                     max_row_peak = np.maximum(max_row_peak, row_peaks)
+                    gray_frames.append(arr.mean(axis=2))
 
             # An active video row has real luminance (mean > 3.0 and peak > 25)
             # Black letterbox rows have mean < 1.0 and peak < 10
@@ -356,8 +440,15 @@ def detect_video_bounds(video_path: str):
 
             # If the largest block covers > 80% of the entire frame, it's a native vertical video
             if v_span > h * 0.80:
-                print("[*] Detected native full-height vertical video; preserving full canvas.")
-                return None
+                # No black bars. The clip may still be footage on a still backdrop with
+                # added titles (e.g. a reposted Short): find the moving block instead.
+                # Only for vertical clips: that is where reposts add titles around the footage,
+                # and a landscape shot with a still upper wall must not be cropped.
+                moving = detect_moving_block(gray_frames) if h > w else None
+                if not moving:
+                    print("[*] Detected native full-height vertical video; preserving full canvas.")
+                    return None
+                v_top, v_bot = moving
 
             # 1px inward safety inset to eliminate edge aliasing
             crop_top = v_top + 1
@@ -370,6 +461,186 @@ def detect_video_bounds(video_path: str):
     return None
 
 
+def build_watermark_mask(video_path: str, boxes: List[Tuple[int, int, int, int]], out_png: str,
+                         require_edges: bool = False) -> Optional[str]:
+    """
+    Turns rough watermark boxes (x0, y0, x1, y1 in source pixels) into an exact mask for ffmpeg's
+    removelogo: inside each box, the pixels that keep a sharp edge in nearly every frame are the
+    watermark's outline (the footage under it moves). The outline is thickened and its holes are
+    filled, so a solid logo (a circle badge) is covered whole and text gets its letters covered.
+    Filling only that shape is far less visible than blurring the whole box. A faint or moving
+    watermark leaves almost no such pixels, so its whole box is filled instead.
+    Returns out_png, or None if there is nothing to mask.
+    """
+    if not boxes:
+        return None
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=width,height", "-of",
+         "default=noprint_wrappers=1", str(video_path)], text=True)
+    info = dict(l.split("=", 1) for l in out.strip().splitlines() if "=" in l)
+    w, h, dur = int(info["width"]), int(info["height"]), float(info["duration"])
+
+    frames = []
+    with tempfile.TemporaryDirectory() as td:
+        for i, ts in enumerate(np.linspace(dur * 0.05, dur * 0.95, 12)):
+            f_path = os.path.join(td, f"wm_{i}.png")
+            subprocess.run(["ffmpeg", "-ss", str(ts), "-i", str(video_path), "-vframes", "1", f_path, "-y"], capture_output=True)
+            if os.path.exists(f_path):
+                frames.append(np.array(Image.open(f_path).convert("RGB")))
+    if len(frames) < 4:
+        return None
+    stack = np.stack(frames)  # uint8; each box is converted on its own to keep memory low
+
+    mask = np.zeros((h, w), dtype=bool)
+    for bx0, by0, bx1, by1 in boxes:
+        # Gemini's box can be off by a few dozen pixels: search a wider area, but only keep edges
+        # that touch the box itself, so the wall or set behind is not swept in.
+        pad = max(16, int(0.4 * max(bx1 - bx0, by1 - by0)))
+        x0, y0, x1, y1 = max(0, bx0 - pad), max(0, by0 - pad), min(w, bx1 + pad), min(h, by1 + pad)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        # Colour edges over a 2-pixel step: catches soft (upscaled) logo edges, and a green logo on
+        # a grey wall of equal brightness still differs in the red and blue channels.
+        region = stack[:, y0:y1, x0:x1, :].astype(np.float32)
+        grad = np.zeros(region.shape[:3], dtype=np.float32)
+        grad[:, :, 2:] = np.abs(region[:, :, 2:] - region[:, :, :-2]).max(axis=3)
+        grad[:, 2:, :] = np.maximum(grad[:, 2:, :], np.abs(region[:, 2:] - region[:, :-2]).max(axis=3))
+        outline = (grad > 22).mean(axis=0) > 0.8
+        core = (max(0, bx0 - x0), max(0, by0 - y0), min(x1, bx1) - x0, min(y1, by1) - y0)
+        if outline[core[1]:core[3], core[0]:core[2]].sum() < 40:
+            if require_edges:
+                print(f"[*] Nothing fixed at ({bx0},{by0})-({bx1},{by1}); leaving it")
+                continue
+            mask[by0:by1, bx0:bx1] = True
+            print(f"[*] Watermark at ({bx0},{by0})-({bx1},{by1}) is faint or moving: filling its whole box")
+            continue
+        shape = _solid_shape(outline, core)
+        mask[y0:y1, x0:x1] |= shape
+        print(f"[*] Watermark at ({bx0},{by0})-({bx1},{by1}): filling {int(shape.sum())} pixels of its shape")
+
+    # removelogo needs real pixels on every side of the fill; at the frame edge it has none
+    # and smears colour, so keep the fill a few pixels inside the frame.
+    edge = 4
+    mask[:edge, :] = mask[-edge:, :] = False
+    mask[:, :edge] = mask[:, -edge:] = False
+    if not mask.any():
+        return None
+    Image.fromarray((mask * 255).astype(np.uint8)).save(out_png)
+    return out_png
+
+
+def _solid_shape(outline: np.ndarray, core: Tuple[int, int, int, int]) -> np.ndarray:
+    """
+    The watermark's solid shape from its persistent edges: thicken them over anti-aliasing, keep
+    only the pieces touching the core box, fill what they enclose. When the outline doesn't close
+    (part of a soft edge was missed), fill its convex hull instead, which is the whole badge.
+    """
+    img = Image.fromarray((outline * 255).astype(np.uint8))
+    img = img.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MaxFilter(5))
+
+    # Keep connected pieces that touch the core box (flood each from a seed inside the box).
+    arr = np.array(img)
+    cx0, cy0, cx1, cy1 = core
+    for y, x in np.argwhere(arr[cy0:cy1, cx0:cx1] == 255):
+        if img.getpixel((int(x + cx0), int(y + cy0))) == 255:
+            ImageDraw.floodfill(img, (int(x + cx0), int(y + cy0)), 128)
+    img = img.point(lambda v: 255 if v == 128 else 0)
+
+    # Fill holes: flood the outside from a 1px border; whatever stays black is enclosed
+    padded = Image.new("L", (img.width + 2, img.height + 2), 0)
+    padded.paste(img, (1, 1))
+    ImageDraw.floodfill(padded, (0, 0), 128)
+    holes = padded.point(lambda v: 255 if v == 0 else 0).crop((1, 1, img.width + 1, img.height + 1))
+    solid = np.array(ImageChops.lighter(img, holes).filter(ImageFilter.MinFilter(3))) > 0
+
+    hull = _convex_hull_mask(np.array(img) > 0)
+    shape = hull if hull.sum() and solid.sum() < 0.6 * hull.sum() else solid
+
+    # Round badges (channel avatars) are the most common watermark: when the shape's box is square
+    # and the shape fills most of the circle inside it, fill that whole circle, so an arc whose
+    # edge was missed doesn't leave a sliver of the badge behind.
+    ys, xs = np.nonzero(shape)
+    if len(xs):
+        bx0, bx1, by0, by1 = xs.min(), xs.max(), ys.min(), ys.max()
+        bw, bh = bx1 - bx0 + 1, by1 - by0 + 1
+        if 0.8 <= bw / bh <= 1.25 and shape.sum() >= 0.7 * np.pi / 4 * bw * bh:
+            circle = Image.new("L", (shape.shape[1], shape.shape[0]), 0)
+            ImageDraw.Draw(circle).ellipse((bx0 - 2, by0 - 2, bx1 + 2, by1 + 2), fill=255)
+            shape = shape | (np.array(circle) > 0)
+    # A little extra all round covers the soft anti-aliased rim.
+    grown = Image.fromarray((shape * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(5))
+    return np.array(grown) > 0
+
+
+def _convex_hull_mask(pixels: np.ndarray) -> np.ndarray:
+    """Filled convex hull of the True pixels (monotone chain over each row's ends)."""
+    pts = []
+    for y in np.unique(np.nonzero(pixels)[0]):
+        xs = np.nonzero(pixels[y])[0]
+        pts += [(int(xs[0]), int(y)), (int(xs[-1]), int(y))]
+    if len(pts) < 3:
+        return pixels.copy()
+    pts = sorted(set(pts))
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    poly = lower[:-1] + upper[:-1]
+    img = Image.new("L", (pixels.shape[1], pixels.shape[0]), 0)
+    ImageDraw.Draw(img).polygon(poly, fill=255, outline=255)
+    return np.array(img) > 0
+
+
+def add_logo_badge(overlay_png: str, footage_top: int, height: int = 104, inset: int = 30):
+    """
+    Puts the SD mark in the top-right corner of the footage, with a soft shadow so it stays
+    readable over bright scenes. Same place every video, so viewers learn to spot it.
+    """
+    if not LOGO_MARK_PATH.exists():
+        print(f"[!] Logo badge skipped: {LOGO_MARK_PATH.name} missing (run make_logo_assets.py)")
+        return
+    mark = Image.open(LOGO_MARK_PATH).convert("RGBA")
+    mark = mark.resize((round(mark.width * height / mark.height), height), Image.Resampling.LANCZOS)
+    x, y = CANVAS_WIDTH - inset - mark.width, footage_top + inset
+
+    alpha = mark.getchannel("A")
+    shadow = Image.new("RGBA", mark.size, (0, 0, 0, 0))
+    shadow.putalpha(alpha.point(lambda v: int(v * 0.6)))
+    pad = 16
+    shadow_layer = Image.new("RGBA", (mark.width + 2 * pad, mark.height + 2 * pad), (0, 0, 0, 0))
+    shadow_layer.paste(shadow, (pad, pad))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(6))
+
+    overlay = Image.open(overlay_png).convert("RGBA")
+    layer = Image.new("RGBA", overlay.size, (0, 0, 0, 0))
+    layer.alpha_composite(shadow_layer, (x - pad + 3, y - pad + 4))
+    layer.alpha_composite(mark, (x, y))
+    Image.alpha_composite(overlay, layer).save(overlay_png)
+
+
+def fitted_height(video_path: str, cropped_px: int = 0) -> int:
+    """Height the clip takes once scaled to fit the 1080x1165 window (for caption placement)."""
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+             "-of", "csv=p=0", str(video_path)], text=True)
+        w, h = (int(v) for v in out.strip().splitlines()[0].split(",")[:2])
+        h = max(1, h - cropped_px)
+        return min(WINDOW_HEIGHT, int(round(CANVAS_WIDTH * h / w)))
+    except Exception as e:
+        print(f"[!] Could not read clip size ({e}); assuming 16:9")
+        return 608
+
+
 def render_short(
     input_video: str,
     output_video: str,
@@ -378,7 +649,9 @@ def render_short(
     crop_bottom_px: int = 0,
     auto_crop_letterbox: bool = True,
     add_captions: bool = False,
-    ass_file_override: Optional[str] = None
+    ass_file_override: Optional[str] = None,
+    watermark_mask: Optional[str] = None,
+    logo_badge: bool = True
 ):
     """
     Composites the full 1080x1920 video:
@@ -411,6 +684,10 @@ def render_short(
     bounds = detect_video_bounds(input_video) if auto_crop_letterbox else None
 
     video_filters = []
+    if watermark_mask and os.path.exists(watermark_mask):
+        # Fill the watermark first, on the untouched source, where the mask was measured
+        mask_escaped = watermark_mask.replace("\\", "/").replace(":", "\\:")
+        video_filters.append(f"removelogo=f='{mask_escaped}'")
     if bounds:
         top_y, bot_y, total_h, total_w = bounds
         # Apply any manual fine-tuning offsets
@@ -419,20 +696,26 @@ def render_short(
         crop_h = eff_bot - eff_top
         video_filters.append(f"crop=iw:{crop_h}:0:{eff_top}")
         # Scale clean video to fill width (1080px)
-        video_filters.append(f"scale={CANVAS_WIDTH}:-2")
+        video_filters.append(ENHANCE_BEFORE_SCALE)
+        video_filters.append(f"scale={CANVAS_WIDTH}:-2:flags=lanczos")
+        video_filters.append(ENHANCE_AFTER_SCALE)
         rendered_h = int(round(CANVAS_WIDTH * crop_h / max(1, total_w)))
     else:
         # Manual crop if specified
         if crop_top_px > 0 or crop_bottom_px > 0:
             video_filters.append(f"crop=iw:ih-{crop_top_px + crop_bottom_px}:0:{crop_top_px}")
-        video_filters.append(f"scale={CANVAS_WIDTH}:{WINDOW_HEIGHT}:force_original_aspect_ratio=decrease")
-        rendered_h = 608  # Default 16:9 estimate
+        video_filters.append(ENHANCE_BEFORE_SCALE)
+        video_filters.append(f"scale={CANVAS_WIDTH}:{WINDOW_HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos")
+        video_filters.append(ENHANCE_AFTER_SCALE)
+        rendered_h = fitted_height(input_video, crop_top_px + crop_bottom_px)
 
     # Dynamic subtitle placement: sit ~45px inside the bottom of the video frame
     v_display_top = WINDOW_TOP + (WINDOW_HEIGHT - rendered_h) // 2
     v_display_bottom = v_display_top + rendered_h
     # In ASS with bottom alignment (Alignment=2), MarginV is measured from canvas bottom (1920)
     caption_margin_v = CANVAS_HEIGHT - (v_display_bottom - 45)
+    if logo_badge:
+        add_logo_badge(overlay_png, v_display_top)
     if ass_file and os.path.exists(ass_file):
         update_ass_margin_v(ass_file, caption_margin_v)
 
@@ -465,8 +748,8 @@ def render_short(
         "-map", out_label,
         "-map", "0:a?",
         "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "18",
+        "-preset", "medium",
+        "-crf", "17",
         "-c:a", "aac",
         "-b:a", "192k",
         "-pix_fmt", "yuv420p",
@@ -487,6 +770,7 @@ if __name__ == "__main__":
     parser.add_argument("--title", required=True, help="Episode title to display on the orange bar")
     parser.add_argument("--crop-bottom", type=int, default=0, help="Pixels to crop off bottom of source video (removes watermarks)")
     parser.add_argument("--captions", action="store_true", help="Auto-transcribe and burn captions via Whisper")
+    parser.add_argument("--no-logo", action="store_true", help="Leave the Startup Daily badge off the footage")
     parser.add_argument("--out", default=str(OUTPUT_DIR / "startup_daily_short.mp4"), help="Output video path")
 
     args = parser.parse_args()
@@ -506,5 +790,6 @@ if __name__ == "__main__":
         output_video=args.out,
         title=args.title,
         crop_bottom_px=args.crop_bottom,
-        add_captions=args.captions
+        add_captions=args.captions,
+        logo_badge=not args.no_logo
     )

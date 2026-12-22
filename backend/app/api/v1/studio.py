@@ -12,7 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app.core.auth import CurrentUser, require_current_user
+from app.core.auth import require_studio_key
 from app.core.config import get_settings
 
 # Dynamically locate the scripts/startup_daily directory by walking up
@@ -31,17 +31,9 @@ if not SCRIPTS_DIR:
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-def require_studio_owner(current_user: CurrentUser = Depends(require_current_user)) -> CurrentUser:
-    """Studio is a personal tool: only the configured owner emails may use it.
+from maker import YTDLP  # noqa: E402  (shared yt-dlp base command)
 
-    Anyone else gets 404, so the tool's existence isn't advertised.
-    """
-    if current_user.email.strip().lower() not in get_settings().studio_owner_emails:
-        raise HTTPException(status_code=404, detail="Not found.")
-    return current_user
-
-
-router = APIRouter(dependencies=[Depends(require_studio_owner)])
+router = APIRouter(dependencies=[Depends(require_studio_key)])
 
 OUTPUT_DIR = SCRIPTS_DIR / "output"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -71,6 +63,7 @@ class GenerateRequest(BaseModel):
     crop_bottom: int = Field(0, description="Pixels to crop from bottom (removes watermarks)")
     auto_crop: bool = Field(True, description="Auto-detect genuine video footage and remove third-party text/watermarks")
     captions: bool = Field(False, description="Whether to auto-transcribe and burn captions")
+    remove_watermark: bool = Field(True, description="Find watermarks with Gemini and fill them in")
     auto_schedule: bool = Field(False, description="Whether to auto-generate SEO description/tags and queue to Postiz")
 
 
@@ -124,10 +117,12 @@ def fetch_raw_video_title(url: str) -> str:
     """Extracts raw title from video URL using yt-dlp."""
     try:
         clean_url = url.split("?")[0].strip() if "?" in url else url.strip()
-        cmd = ["yt-dlp", "--no-warnings", "--get-title", clean_url]
+        cmd = YTDLP + ["--get-title", clean_url]
         res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
         if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
+            # Drop hashtags: "Life rewards action #shorts #viral" -> "Life rewards action"
+            words = [w for w in res.stdout.strip().split() if not w.startswith("#")]
+            return " ".join(words).strip(" .|-")
     except Exception as e:
         print(f"[!] Raw title extraction failed: {e}")
     return ""
@@ -152,16 +147,15 @@ def to_clean_title_case(text: str) -> str:
     return " ".join(clean_words)
 
 
-def call_studio_llm(prompt: str, system_prompt: str = "") -> str:
+def call_studio_llm(prompt: str, system_prompt: str = "", image_jpeg: Optional[bytes] = None) -> str:
     """
-    Executes an LLM call for YouTube Studio Automation.
-    Prioritizes Google Gemini (gemini-2.0-flash) via Google AI Studio's 100% free tier
-    to protect and conserve Crowscap's Qwen product tokens.
-    Gracefully falls back to Qwen if Gemini is not configured or encounters an issue.
+    Executes an LLM call for YouTube Studio Automation via Google Gemini's free tier.
+    Raises when Gemini is not configured or every model fails; callers fall back to
+    the raw title or a default template.
     """
-    from app.core.config import get_settings
-    settings = get_settings()
-    gemini_key = os.getenv("GEMINI_API_KEY") or settings.gemini_api_key_value
+    gemini_key = os.getenv("GEMINI_API_KEY") or get_settings().gemini_api_key_value
+    if not gemini_key:
+        raise RuntimeError("GEMINI_API_KEY is not set")
 
     if gemini_key:
         try:
@@ -175,7 +169,15 @@ def call_studio_llm(prompt: str, system_prompt: str = "") -> str:
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
-            messages.append({"role": "user", "content": prompt})
+            if image_jpeg:
+                import base64
+                data_url = "data:image/jpeg;base64," + base64.b64encode(image_jpeg).decode()
+                messages.append({"role": "user", "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ]})
+            else:
+                messages.append({"role": "user", "content": prompt})
 
             models_to_try = ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite"]
             for gem_model in models_to_try:
@@ -191,33 +193,126 @@ def call_studio_llm(prompt: str, system_prompt: str = "") -> str:
                 except Exception as model_err:
                     print(f"[!] Gemini {gem_model} attempt: {model_err}, trying next...")
         except Exception as e:
-            print(f"[!] Gemini studio engine failed ({e}), falling back to Qwen...")
+            print(f"[!] Gemini studio engine failed ({e})")
 
-    # Fallback to Qwen
-    from app.ai.qwen_client import QwenClient
-    qwen = QwenClient()
-    full_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
-    return qwen.chat_once(full_prompt)
+    raise RuntimeError("Gemini returned no answer from any model")
 
 
-def extract_speaker_name(raw_title: str, transcript: str = "") -> str:
+def fetch_video_hints(url: str) -> str:
+    """Description and tags from the source page: repost pages often name the speaker only there."""
+    try:
+        clean_url = url.split("?")[0].strip()
+        cmd = YTDLP + ["--skip-download", "--print", "%(description)s", "--print", "%(tags)s", clean_url]
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+        if res.returncode == 0:
+            return res.stdout.strip()[:1000]
+    except Exception as e:
+        print(f"[!] Video description/tags fetch failed: {e}")
+    return ""
+
+
+def grab_frame_jpeg(video_path: Path, at: float = 0.25, rows: Optional[tuple[int, int]] = None) -> Optional[bytes]:
+    """One frame (at this fraction of the clip, optionally only rows y0..y1) as JPEG bytes, for Gemini."""
+    try:
+        dur = float(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video_path)],
+            text=True).strip())
+        res = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{dur * at:.2f}", "-i", str(video_path), "-vframes", "1",
+             "-vf", (f"crop=iw:{rows[1] - rows[0]}:0:{rows[0]}," if rows else "") + "scale=720:-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1"],
+            capture_output=True, timeout=60)
+        return res.stdout or None
+    except Exception as e:
+        print(f"[!] Frame grab failed: {e}")
+        return None
+
+
+WATERMARK_PROMPT = """List every WATERMARK in this video frame: channel names, logos, handles (@name), website URLs or "Source:" credits added on top of the footage by an editor.
+Do NOT include subtitles/captions of speech, and do NOT include anything that is physically part of the filmed scene (signs, screens, clothing).
+Return ONLY JSON: [{"label": "...", "box_2d": [ymin, xmin, ymax, xmax]}] with coordinates normalised to 0-1000. Return [] if there is none."""
+
+
+def _ask_watermark_boxes(frame_jpeg: bytes) -> list[dict]:
+    import json
+    raw = call_studio_llm(WATERMARK_PROMPT, image_jpeg=frame_jpeg).strip()
+    raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    found = json.loads(raw)
+    return [b for b in found if isinstance(b, dict) and len(b.get("box_2d", [])) == 4]
+
+
+def _overlap(a: list, b: list) -> float:
+    """Intersection over union of two [ymin, xmin, ymax, xmax] boxes."""
+    iy = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    ix = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = iy * ix
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def find_watermarks(video_path: Path, rows: Optional[tuple[int, int]] = None) -> list[tuple[str, tuple[int, int, int, int]]]:
     """
-    Extracts the verified speaker or founder name from the video title or opening transcript.
-    Returns clean Name (e.g. 'Naval Ravikant', 'Elon Musk') or '' if none identified.
+    Gemini marks watermarks on three frames spread over the clip (only the footage rows, so a
+    small logo is big enough to notice). A watermark stays put, so only marks found in the same
+    place in at least two frames are kept; a passing sign or a one-off caption is dropped.
+    Returns [(label, (x0, y0, x1, y1) in source pixels)].
     """
-    if not raw_title and not transcript:
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+         "-of", "csv=p=0", str(video_path)], text=True)
+    w, h = (int(v) for v in out.strip().splitlines()[0].split(",")[:2])
+    y0, y1 = rows if rows else (0, h)
+
+    # Each group: [union box, labels, frames it was seen in]
+    groups: list[list] = []
+    for frame_no, at in enumerate((0.25, 0.5, 0.75)):
+        frame = grab_frame_jpeg(video_path, at, rows)
+        if not frame:
+            continue
+        for mark in _ask_watermark_boxes(frame):
+            box = mark["box_2d"]
+            group = next((g for g in groups if _overlap(g[0], box) >= 0.3), None)
+            if group:
+                group[0] = [min(group[0][0], box[0]), min(group[0][1], box[1]), max(group[0][2], box[2]), max(group[0][3], box[3])]
+                group[2].add(frame_no)
+            else:
+                groups.append([list(box), str(mark.get("label", "watermark")), {frame_no}])
+
+    kept = []
+    for (ymin, xmin, ymax, xmax), label, seen in groups:
+        if len(seen) >= 2:
+            kept.append((label, (int(xmin * w / 1000), y0 + int(ymin * (y1 - y0) / 1000),
+                                 int(xmax * w / 1000), y0 + int(ymax * (y1 - y0) / 1000))))
+    return kept
+
+
+def extract_speaker_name(raw_title: str, transcript: str = "", hints: str = "", frame_jpeg: Optional[bytes] = None) -> str:
+    """
+    The speaker's name, but only if it is written somewhere: the title, description/tags,
+    the transcript, or on-screen text in the frame. Never identified from a face.
+    Returns clean Name (e.g. 'Naval Ravikant') or '' if none is written.
+    """
+    if not raw_title and not transcript and not hints and not frame_jpeg:
         return ""
 
-    prompt = f"""Identify the real person, founder, CEO, or guest who is speaking or is the primary subject of this video.
-Video Title: "{raw_title}"
-Spoken Audio Snippet: "{transcript[:300] if transcript else ''}"
+    prompt = f"""Who is the person speaking in this video clip?
+
+Use ONLY names that are written down in one of these:
+- the video title, description or tags below (tags may be misspelled or joined, e.g. "conorneil")
+- the spoken transcript (e.g. someone introducing themselves or being introduced)
+- text visible in the attached frame, if any (on-screen captions like "Name: quote", "Source: Name", name tags)
 
 Rules:
-1. If a specific real person is named in the title (e.g. "Naval Ravikant", "Elon Musk", "Palmer Luckey"), return ONLY their full name.
-2. If NO real person is named, return "NONE".
-3. Return ONLY the name or "NONE", with no explanation, no quotation marks, and no extra words."""
+1. NEVER identify anyone from their face or appearance. If no name is written, answer NONE.
+2. Ignore names of repost channels and pages (e.g. "Grow As Entrepreneurs"); only a person's name counts.
+3. When the same name appears in several places, use the spelling shown on screen.
+4. Return ONLY the person's full name, or NONE. No explanation, no quotation marks.
+
+Video Title: "{raw_title}"
+Description and tags: "{hints}"
+Spoken Audio Snippet: "{transcript[:300] if transcript else ''}"
+"""
     try:
-        res = call_studio_llm(prompt)
+        res = call_studio_llm(prompt, image_jpeg=frame_jpeg)
         cleaned = res.strip().replace('"', '').replace("'", "").replace("*", "").strip()
         if cleaned.upper() in ["NONE", "N/A", "UNKNOWN", "NO", "NONE."]:
             return ""
@@ -229,7 +324,7 @@ Rules:
     return ""
 
 
-def revamp_title_with_qwen(raw_title: str) -> str:
+def revamp_title(raw_title: str) -> str:
     """Uses free Gemini fast model to craft a punchy, high-retention Startup Daily hook for the orange banner."""
     if not raw_title or not raw_title.strip():
         return ""
@@ -268,20 +363,24 @@ Raw Title: {raw_title}"""
         return raw_title.strip().upper()
 
 
-def generate_hook_from_transcript(transcript: str, raw_title: str = "") -> str:
+def generate_hook_from_transcript(transcript: str, raw_title: str = "", speaker: Optional[str] = None,
+                                  proven_title: Optional[str] = None, proven_views: int = 0) -> str:
     """
     Uses Gemini fast model to extract a punchy, high-retention orange banner hook
     anchored with the founder/speaker's verified name directly from the spoken transcript and raw title.
     """
     if not transcript or not transcript.strip():
-        return revamp_title_with_qwen(raw_title) if raw_title else "STARTUP DAILY EXCLUSIVE"
+        return revamp_title(raw_title) if raw_title else "STARTUP DAILY EXCLUSIVE"
 
-    speaker = extract_speaker_name(raw_title, transcript)
+    if speaker is None:
+        speaker = extract_speaker_name(raw_title, transcript)
     prefix = f"{speaker.upper()}: " if speaker else ""
     anchor_rule = f"""SPEAKER IDENTITY (LOCKED): {speaker}
 MANDATORY: You MUST start the banner title with: "{speaker.upper()}: "
 Do NOT substitute, invent, or use ANY other name under any circumstances.""" if speaker else """SPEAKER IDENTITY: Unknown / None
 Craft a punchy hook starting with "STARTUP DAILY: " or a strong action verb."""
+    proven = (f"\nThe Short we are remaking was titled \"{proven_title}\" and got {proven_views:,} views. "
+              "Keep the angle that made it work (who and what it is about), in our own words.\n") if proven_title else ""
 
     try:
         prompt = f"""You are the executive producer for Startup Daily packaging viral shorts for founders.
@@ -295,9 +394,11 @@ CRITICAL RULES:
 3. Structure:
    - Pattern: "{prefix}[SPECIFIC TAKEAWAY]"
    - The takeaway MUST describe the specific, unique claim or action spoken in the transcript.
-4. BANNED VAGUE WORDS (never use these meaningless teasers): SECRETS, MINDSET, SUCCESS, LESSONS, TRUTH, JOURNEY, HUSTLE, GRIND, AMAZING, SHOCKING, INSANE.
-5. Output ONLY the single banner title string in ALL CAPS. No quotes, no explanations, no extra text.
-
+4. Attribution: if the speaker is retelling what SOMEONE ELSE said or did, never put that person's words in the
+   speaker's mouth. Name who it is about, e.g. "MARC ANDREESSEN: WHAT STEVE JOBS TOLD HIM ABOUT FOCUS", not "MARC ANDREESSEN: I ONLY FOCUS ON ONE THING".
+5. BANNED VAGUE WORDS (never use these meaningless teasers): SECRETS, MINDSET, SUCCESS, LESSONS, TRUTH, JOURNEY, HUSTLE, GRIND, AMAZING, SHOCKING, INSANE.
+6. Output ONLY the single banner title string in ALL CAPS. No quotes, no explanations, no extra text.
+{proven}
 Original Video Title: {raw_title}
 Spoken Transcript:
 "{transcript.strip()}"
@@ -310,10 +411,10 @@ Spoken Transcript:
             if speaker and not out.startswith(speaker.upper()):
                 out = f"{speaker.upper()}: {out}"
             return out
-        return revamp_title_with_qwen(raw_title) if raw_title else "STARTUP DAILY EXCLUSIVE"
+        return revamp_title(raw_title) if raw_title else "STARTUP DAILY EXCLUSIVE"
     except Exception as e:
         print(f"[!] Transcript hook generation failed ({e}), falling back to raw title.")
-        return revamp_title_with_qwen(raw_title) if raw_title else "STARTUP DAILY EXCLUSIVE"
+        return revamp_title(raw_title) if raw_title else "STARTUP DAILY EXCLUSIVE"
 
 
 def get_optimal_schedule_time_utc() -> tuple[str, str]:
@@ -337,7 +438,18 @@ def get_optimal_schedule_time_utc() -> tuple[str, str]:
     return iso_utc, wat_str
 
 
-def generate_shorts_metadata(raw_title: str, hook_title: str, transcript: str = "") -> dict:
+def build_description_html(synopsis: str, hashtags: list[str]) -> str:
+    """YouTube description as Postiz expects it (HTML paragraphs). Only the verified channel handle."""
+    import html
+    return f"""<p>{html.escape(synopsis.strip())}</p>
+<p>{html.escape(" ".join(hashtags))}</p>
+<p>━━━━━━━━━━━━━━━━━━━━━━━━</p>
+<p>🚀 <strong>Welcome to Startup Daily</strong> — Your daily dose of unfiltered insights, founder playbooks, and raw lessons from the world's greatest builders.</p>
+<p>🔔 Subscribe for daily startup clips: @startupsdaily</p>
+<p>━━━━━━━━━━━━━━━━━━━━━━━━</p>"""
+
+
+def generate_shorts_metadata(raw_title: str, hook_title: str, transcript: str = "", speaker: Optional[str] = None) -> dict:
     """
     Uses Gemini fast model to craft a complete YouTube Shorts SEO bundle:
     - YouTube Title: Title Case (NOT ALL CAPS!), includes speaker name + curiosity hook, under 75 chars + #shorts
@@ -348,7 +460,8 @@ def generate_shorts_metadata(raw_title: str, hook_title: str, transcript: str = 
     """
     import json
 
-    speaker = extract_speaker_name(raw_title, transcript)
+    if speaker is None:
+        speaker = extract_speaker_name(raw_title, transcript)
     if not speaker and ":" in hook_title:
         candidate = hook_title.split(":")[0].strip()
         if candidate and len(candidate.split()) <= 3 and not any(w in candidate.lower() for w in ["startup", "daily"]):
@@ -427,7 +540,7 @@ Spoken Transcript:
         if parsed.get("tags") and isinstance(parsed["tags"], list):
             tags = parsed["tags"]
     except Exception as e:
-        print(f"[!] Qwen metadata generation failed ({e}), using default template.")
+        print(f"[!] Metadata generation failed ({e}), using default template.")
 
     # Enforce Title Case on YouTube title (NEVER screaming ALL CAPS)
     upper_count = sum(1 for c in yt_title if c.isupper())
@@ -441,15 +554,7 @@ Spoken Transcript:
     if "#shorts" not in [h.lower() for h in hashtags]:
         hashtags.append("#shorts")
 
-    hashtags_str = " ".join(hashtags)
-    description = f"""<p>{synopsis}</p>
-<p>{hashtags_str}</p>
-<p>━━━━━━━━━━━━━━━━━━━━━━━━</p>
-<p>🚀 <strong>Welcome to Startup Daily</strong> — Your daily dose of unfiltered insights, founder playbooks, and raw lessons from the world's greatest builders.</p>
-<p>🔔 Subscribe for daily startup clips: @startupsdaily</p>
-<p>🌐 Website: https://startupdaily.com</p>
-<p>📱 Follow on X / Instagram: @startupsdaily</p>
-<p>━━━━━━━━━━━━━━━━━━━━━━━━</p>"""
+    description = build_description_html(synopsis, hashtags)
 
     iso_utc, wat_str = get_optimal_schedule_time_utc()
 
@@ -621,7 +726,8 @@ def run_pipeline_worker(
     crop_bottom: int,
     auto_crop: bool,
     captions: bool,
-    auto_schedule: bool = False
+    auto_schedule: bool = False,
+    remove_watermark: bool = True
 ):
     job = JOBS.get(job_id)
     if not job:
@@ -671,14 +777,41 @@ def run_pipeline_worker(
         job["progress"] = 50
         effective_title = title.strip().upper() if title else ""
         if not effective_title or effective_title == "AUTO":
-            active_engine = "Gemini AI (100% Free)" if (os.getenv("GEMINI_API_KEY") or get_settings().gemini_api_key_value) else "Qwen AI"
-            log(f"Extracting viral founder hook from verbatim transcript using {active_engine}...")
-            effective_title = generate_hook_from_transcript(full_transcript, raw_t)
+            if os.getenv("GEMINI_API_KEY") or get_settings().gemini_api_key_value:
+                log("Extracting viral founder hook from verbatim transcript using Gemini AI...")
+            else:
+                log("GEMINI_API_KEY not set: using the source video's own title for the banner.")
+            speaker = extract_speaker_name(raw_t, full_transcript, fetch_video_hints(clean_url), grab_frame_jpeg(temp_input))
+            job["speaker"] = speaker
+            log(f"Speaker named in the clip: {speaker}" if speaker else "No speaker name written in the title, tags, transcript or on screen.")
+            effective_title = generate_hook_from_transcript(full_transcript, raw_t, speaker)
             job["title"] = effective_title
             log(f"AI Spoken Hook: '{effective_title}'")
         else:
             job["title"] = effective_title
             log(f"Using custom title: '{effective_title}'")
+
+        # Stage 3b: Watermarks (filled in, never cropped: the footage keeps its shape)
+        watermark_mask = None
+        if remove_watermark:
+            job["stage"] = "watermark"
+            job["progress"] = 58
+            if not (os.getenv("GEMINI_API_KEY") or get_settings().gemini_api_key_value):
+                log("Watermark removal needs GEMINI_API_KEY: skipped.")
+            else:
+                log("Looking for watermarks with Gemini AI...")
+                try:
+                    import maker
+                    bounds = maker.detect_video_bounds(str(temp_input)) if auto_crop else None
+                    marks = find_watermarks(temp_input, (bounds[0], bounds[1]) if bounds else None)
+                    if not marks:
+                        log("No watermark found.")
+                    else:
+                        log("Watermark found: " + ", ".join(f"'{label}'" for label, _ in marks) + ". Filling it in.")
+                        watermark_mask = maker.build_watermark_mask(
+                            str(temp_input), [box for _, box in marks], str(OUTPUT_DIR / f"watermark_{job_id}.png"))
+                except Exception as e:
+                    log(f"Watermark check failed ({e}); rendering without removal.")
 
         # Stage 4: Video bounds & motion crop
         job["stage"] = "analyzing"
@@ -714,23 +847,25 @@ def run_pipeline_worker(
             crop_bottom_px=crop_bottom,
             auto_crop_letterbox=auto_crop,
             add_captions=captions,
-            ass_file_override=ass_file_override
+            ass_file_override=ass_file_override,
+            watermark_mask=watermark_mask
         )
         log("Video composited and encoded successfully!")
 
-        # Clean up source file
-        if temp_input.exists():
-            try:
-                temp_input.unlink()
-            except Exception:
-                pass
+        # Clean up the source file and the watermark mask
+        for leftover in (temp_input, Path(watermark_mask) if watermark_mask else None):
+            if leftover and leftover.exists():
+                try:
+                    leftover.unlink()
+                except Exception:
+                    pass
 
         # Stage 6: Optional Autonomous Postiz Scheduling
         if auto_schedule:
             job["stage"] = "scheduling"
             job["progress"] = 92
             log("Auto-schedule enabled. Generating YouTube Shorts SEO metadata from transcript...")
-            meta = generate_shorts_metadata(raw_t, effective_title, full_transcript)
+            meta = generate_shorts_metadata(raw_t, effective_title, full_transcript, job.get("speaker"))
             log(f"SEO Title: {meta['title']}")
             log(f"Optimal Slot: {meta['scheduled_date_formatted']}")
             log("Ingesting video to Postiz and queueing YouTube post...")
@@ -762,6 +897,16 @@ def run_pipeline_worker(
         job["stage"] = "error"
 
 
+@router.get("/status")
+def studio_status():
+    """Which optional services are configured, so the page can say so honestly."""
+    settings = get_settings()
+    return {
+        "gemini": bool(os.getenv("GEMINI_API_KEY") or settings.gemini_api_key_value),
+        "postiz": bool(settings.postiz_api_key_value and settings.postiz_youtube_integration_id),
+    }
+
+
 @router.post("/generate", response_model=GenerateResponse)
 def generate_short(req: GenerateRequest, background_tasks: BackgroundTasks):
     """Starts the end-to-end video creation pipeline."""
@@ -784,6 +929,7 @@ def generate_short(req: GenerateRequest, background_tasks: BackgroundTasks):
         "crop_bottom": req.crop_bottom,
         "auto_crop": req.auto_crop,
         "captions": req.captions,
+        "remove_watermark": req.remove_watermark,
         "auto_schedule": req.auto_schedule,
         "transcript": None,
         "logs": [f"[{time.strftime('%H:%M:%S')}] Job queued with title '{req.title}'"],
@@ -798,7 +944,7 @@ def generate_short(req: GenerateRequest, background_tasks: BackgroundTasks):
     # Run in background
     thread = threading.Thread(
         target=run_pipeline_worker,
-        args=(job_id, req.url, req.title, req.crop_top, req.crop_bottom, req.auto_crop, req.captions, req.auto_schedule),
+        args=(job_id, req.url, req.title, req.crop_top, req.crop_bottom, req.auto_crop, req.captions, req.auto_schedule, req.remove_watermark),
         daemon=True
     )
     thread.start()
@@ -827,11 +973,11 @@ def stream_video(filename: str):
 
 @router.post("/suggest-title", response_model=SuggestTitleResponse)
 def suggest_title(req: SuggestTitleRequest):
-    """Fetches video title and revamps it using Qwen fast model."""
+    """Fetches video title and revamps it with Gemini."""
     raw_title = fetch_raw_video_title(req.url)
     if not raw_title:
         return SuggestTitleResponse(raw_title="", revamped_title="")
-    revamped = revamp_title_with_qwen(raw_title)
+    revamped = revamp_title(raw_title)
     return SuggestTitleResponse(raw_title=raw_title, revamped_title=revamped)
 
 
