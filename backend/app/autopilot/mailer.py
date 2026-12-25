@@ -3,9 +3,11 @@
 import html
 from datetime import datetime
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 
+from app.core import login
 from app.core.config import get_settings
 
 ORANGE = "#FF6B00"
@@ -34,10 +36,16 @@ def send(subject: str, body_html: str, log=print) -> bool:
 
 def review_link(item_id: Optional[str] = None) -> str:
     base = get_settings().public_url.rstrip("/")
-    return f"{base}/review/{item_id}" if item_id else f"{base}/review"
+    path = f"/review/{item_id}" if item_id else "/review"
+    if login.is_online(base):
+        # The online page needs a sign-in; the link signs the owner in on the way.
+        return f"{base}/api/login?t={login.login_token()}&next={quote(path)}"
+    return f"{base}{path}"
 
 
 def _page(inner: str) -> str:
+    where = ("Links open your review page and sign you in (they work for 14 days)."
+             if login.is_online(get_settings().public_url) else "Links open the studio on the laptop it runs on.")
     return (
         "<div style=\"font-family:-apple-system,Segoe UI,Arial,sans-serif;background:#f4f4f5;padding:24px 12px\">"
         "<div style=\"max-width:600px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e4e4e7\">"
@@ -45,7 +53,7 @@ def _page(inner: str) -> str:
         f"<span style=\"color:{ORANGE}\">&#9679;</span>&nbsp; Startup Daily Studio</div>"
         f"<div style=\"padding:22px\">{inner}</div>"
         "<div style=\"padding:14px 22px;border-top:1px solid #eee;color:#71717a;font-size:12px\">"
-        "Links open the studio on the laptop it runs on. Nothing is posted until you press Approve."
+        f"{where} Nothing is posted until you press Approve."
         "</div></div></div>"
     )
 

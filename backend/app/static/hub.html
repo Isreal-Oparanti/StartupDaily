@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Startup Daily · Review</title>
+<style>
+  :root { --bg:#0b0b0d; --card:#151518; --line:#26262b; --text:#f4f4f5; --dim:#a1a1aa; --orange:#ff6b00; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  header { position:sticky; top:0; z-index:5; display:flex; align-items:center; gap:10px; padding:12px 16px;
+           background:rgba(11,11,13,.92); backdrop-filter:blur(8px); border-bottom:1px solid var(--line); }
+  header b { font-size:15px; } header .dot { color:var(--orange); }
+  header a { margin-left:auto; color:var(--dim); text-decoration:none; font-size:13px; }
+  main { max-width:720px; margin:0 auto; padding:16px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:22px 0 10px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:12px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .grow { flex:1; min-width:0; }
+  .title { font-weight:800; letter-spacing:.01em; }
+  .muted { color:var(--dim); font-size:13px; }
+  .chip { display:inline-block; border:1px solid var(--line); border-radius:999px; padding:2px 9px; font-size:12px; white-space:nowrap; }
+  .review { color:#fdba74; border-color:#7c2d12; } .revising,.scheduling,.making { color:#7dd3fc; border-color:#0c4a6e; }
+  .approved { color:#fcd34d; border-color:#78350f; } .scheduled { color:#6ee7b7; border-color:#064e3b; }
+  .rejected { color:#a1a1aa; } .failed { color:#fca5a5; border-color:#7f1d1d; }
+  a.open { display:block; color:inherit; text-decoration:none; }
+  video { width:100%; max-height:70vh; background:#000; border-radius:12px; display:block; }
+  label { display:block; font-size:12px; color:var(--dim); margin:12px 0 4px; }
+  input, textarea { width:100%; background:#0f0f12; color:var(--text); border:1px solid var(--line); border-radius:10px;
+                    padding:10px; font:inherit; }
+  textarea { min-height:84px; resize:vertical; }
+  button { font:inherit; font-weight:700; border-radius:11px; border:1px solid var(--line); background:#1d1d22; color:var(--text);
+           padding:12px 14px; cursor:pointer; }
+  button.primary { background:var(--orange); border-color:var(--orange); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  .actions { display:grid; gap:10px; margin-top:14px; }
+  .note { border-radius:11px; padding:10px 12px; font-size:13px; margin-top:12px; }
+  .info { background:#082f49; color:#bae6fd; } .err { background:#450a0a; color:#fecaca; } .ok { background:#052e16; color:#bbf7d0; }
+  .hist div { border-left:2px solid var(--line); padding:2px 0 8px 10px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header><span class="dot">●</span><b>Startup Daily</b><a href="/review" data-nav>All Shorts</a></header>
+<main id="app"><p class="muted">Loading…</p></main>
+<script>
+const app = document.getElementById("app");
+const BUSY = ["making", "revising", "scheduling"];
+const LABEL = { making: "Being made", review: "Waiting for you", revising: "Making your change", scheduling: "Sending to Postiz",
+  approved: "Approved · waiting for Postiz", scheduled: "Scheduled", rejected: "Rejected", failed: "Failed" };
+let timer = null;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const views = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "K" : String(n || 0);
+const chip = (s) => `<span class="chip ${esc(s)}">${esc(LABEL[s] || s)}</span>`;
+
+async function api(path, body) {
+  const res = await fetch("/web/api" + path, body === undefined ? { cache: "no-store" } :
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) { location.reload(); throw new Error("Signed out"); }
+  if (!res.ok) throw new Error(data.detail || `Something went wrong (${res.status})`);
+  return data;
+}
+
+function go(path) { history.pushState({}, "", path); route(); }
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-nav]");
+  if (a) { e.preventDefault(); go(a.getAttribute("href")); }
+});
+window.addEventListener("popstate", route);
+
+function route() {
+  clearTimeout(timer);
+  const m = location.pathname.match(/^\/review\/([\w-]+)/);
+  (m ? showItem(m[1]) : showList()).catch((e) => app.innerHTML = `<div class="note err">${esc(e.message)}</div>`);
+}
+
+function proof(i) {
+  const bits = [];
+  if (i.source_channel) bits.push(`From ${esc(i.source_channel)}`);
+  if (i.source_views) bits.push(`${views(i.source_views)} views`);
+  if (i.source_outlier) bits.push(`${Math.round(i.source_outlier)}× that channel's usual`);
+  return bits.join(" · ");
+}
+
+function footage(i) {
+  if (i.mode === "original" && i.original) return `Cut from the full video: ${esc(i.original.title)}${i.clip_height ? ` (${i.clip_height}p)` : ""}`;
+  if (i.mode === "refurbish") return "Remade from the Short (watermark removed, sharpened)";
+  return "";
+}
+
+async function showList() {
+  const [items, o] = await Promise.all([api("/items"), api("/overview")]);
+  const by = (st) => items.filter((i) => st.includes(i.status));
+  const waiting = by(["review", "revising", "scheduling", "making"]);
+  const card = (i) => `<a class="open card" href="/review/${esc(i.id)}" data-nav>
+      <div class="row"><div class="grow title">${esc(i.hook_title || i.source_title)}</div>${chip(i.status)}</div>
+      <div class="muted">${proof(i)}</div>
+      ${i.scheduled_human ? `<div class="muted">Goes out ${esc(i.scheduled_human)}</div>` : ""}
+      ${i.error && !BUSY.includes(i.status) ? `<div class="muted" style="color:#fca5a5">${esc(i.error)}</div>` : ""}</a>`;
+  const run = o.run || {};
+  const lastRun = run.running ? "A run is going on the laptop now." :
+    run.finished_at ? `Last run: ${run.made ?? 0} made, ${run.failed ?? 0} failed.` : "";
+  app.innerHTML = `
+    <div class="card"><div class="row">
+      <div class="grow"><div class="title">${waiting.length} waiting for you</div>
+      <div class="muted">${esc(lastRun)}${o.run_requested ? " A run is requested; the laptop starts it when it's on." : ""}</div></div>
+      <button id="run">Run now</button><button id="pause">${o.paused ? "Resume" : "Pause"}</button></div></div>
+    <h2>Waiting for you</h2>${waiting.map(card).join("") || `<p class="muted">Nothing to review right now.</p>`}
+    <h2>Scheduled</h2>${by(["scheduled", "approved"]).map(card).join("") || `<p class="muted">Nothing scheduled.</p>`}
+    <h2>Rejected and failed</h2>${by(["rejected", "failed"]).slice(0, 15).map(card).join("") || `<p class="muted">None.</p>`}
+    ${(o.lessons || []).length ? `<h2>What I've learned from you</h2><div class="card muted">${o.lessons.map(esc).join("<br>")}</div>` : ""}`;
+  document.getElementById("run").onclick = async (e) => { e.target.disabled = true; await api("/run", {}); route(); };
+  document.getElementById("pause").onclick = async () => { await api("/pause", { paused: !o.paused }); route(); };
+  if (waiting.some((i) => BUSY.includes(i.status))) timer = setTimeout(route, 10000);
+}
+
+async function showItem(id) {
+  const i = await api(`/items/${id}`);
+  const m = i.meta || { title: "", synopsis: "", hashtags: [], tags: [] };
+  const open = i.status === "review";
+  const last = (i.log || []).at(-1) || "";
+  app.innerHTML = `
+    <div class="row" style="margin-bottom:10px"><div class="grow title" style="font-size:17px">${esc(i.hook_title || i.source_title)}</div>${chip(i.status)}</div>
+    ${i.video_url || i.output_filename ? `<video src="/web/video/${esc(i.output_filename)}" controls playsinline preload="metadata"></video>` : ""}
+    <div class="card" style="margin-top:12px"><div class="muted">${proof(i)}</div>
+      ${footage(i) ? `<div class="muted">${footage(i)}</div>` : ""}
+      ${i.source_url ? `<div class="muted"><a style="color:#fdba74" href="${esc(i.source_url)}" target="_blank" rel="noopener">The proven Short</a>${i.original ? ` · <a style="color:#fdba74" href="https://www.youtube.com/watch?v=${esc(i.original.video_id)}" target="_blank" rel="noopener">The full video</a>` : ""}</div>` : ""}</div>
+    ${i.error ? `<div class="note err">${esc(i.error)}</div>` : ""}
+    ${BUSY.includes(i.status) ? `<div class="note info">${i.status === "revising" ? "Making your change. You'll get an email when it's ready." : "Working…"} ${esc(last.replace(/^\[[^\]]+\]\s*/, ""))}</div>` : ""}
+    ${i.status === "scheduled" ? `<div class="note ok">Scheduled for ${esc(i.scheduled_human)}.</div>` : ""}
+    <div class="card">
+      <label>YouTube title</label><input id="title" value="${esc(m.title)}" ${open ? "" : "disabled"}>
+      <label>Description</label><textarea id="synopsis" ${open ? "" : "disabled"}>${esc(m.synopsis)}</textarea>
+      <label>Hashtags</label><input id="hashtags" value="${esc((m.hashtags || []).join(" "))}" ${open ? "" : "disabled"}>
+      <label>Tags (comma separated)</label><input id="tags" value="${esc((m.tags || []).join(", "))}" ${open ? "" : "disabled"}>
+    </div>
+    ${open ? `<div class="actions">
+      <button class="primary" id="approve">Approve for ${esc(i.next_slot_human || "the next slot")}</button>
+      <button id="showChange">Ask for a change</button>
+      <div id="changeBox" class="hidden card"><label>What should change?</label>
+        <textarea id="change" placeholder="e.g. cut the first 2 seconds, or make the banner about the WD-40 story"></textarea>
+        <button class="primary" id="sendChange" style="margin-top:10px;width:100%">Send</button></div>
+      <button id="showReject">Reject</button>
+      <div id="rejectBox" class="hidden card"><label>Why won't it work? (I learn from this)</label>
+        <textarea id="reason" placeholder="e.g. footage too old, or the speaker isn't well known"></textarea>
+        <button id="sendReject" style="margin-top:10px;width:100%">Reject it</button></div>
+      <div id="msg"></div></div>` : ""}
+    ${(i.feedback || []).length ? `<h2>History</h2><div class="hist">${i.feedback.map((f) =>
+      `<div><b>${esc({ changes: "Asked for a change", reject: "Rejected", approve: "Approved" }[f.kind] || f.kind)}</b>${f.text ? `: ${esc(f.text)}` : ""}${f.result ? `<div class="muted">${esc(f.result)}</div>` : ""}</div>`).join("")}</div>` : ""}`;
+  if (open) wire(i);
+  if (BUSY.includes(i.status)) timer = setTimeout(route, 8000);
+}
+
+function wire(i) {
+  const $ = (id) => document.getElementById(id);
+  const say = (text, cls) => $("msg").innerHTML = `<div class="note ${cls}">${esc(text)}</div>`;
+  const busy = (on) => document.querySelectorAll(".actions button").forEach((b) => b.disabled = on);
+  const act = async (fn, done) => { busy(true); try { await fn(); say(done, "ok"); setTimeout(route, 1200); } catch (e) { say(e.message, "err"); busy(false); } };
+  $("approve").onclick = () => act(() => api(`/items/${i.id}/approve`, {
+    title: $("title").value, synopsis: $("synopsis").value,
+    hashtags: $("hashtags").value.split(/[\s,]+/).filter(Boolean).map((h) => h.startsWith("#") ? h : "#" + h),
+    tags: $("tags").value.split(",").map((t) => t.trim()).filter(Boolean),
+  }), "Approved. Sending it to Postiz…");
+  $("showChange").onclick = () => $("changeBox").classList.toggle("hidden");
+  $("showReject").onclick = () => $("rejectBox").classList.toggle("hidden");
+  $("sendChange").onclick = () => { const t = $("change").value.trim(); if (t.length < 3) return say("Say what to change.", "err");
+    act(() => api(`/items/${i.id}/revise`, { request: t }), "Got it. The laptop makes the change when it's on, and you'll get an email."); };
+  $("sendReject").onclick = () => act(() => api(`/items/${i.id}/reject`, { reason: $("reason").value.trim() }), "Rejected. I'll avoid this kind of Short.");
+}
+
+route();
+</script>
+</body>
+</html>

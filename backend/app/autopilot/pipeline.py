@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from app.api.v1 import studio
-from app.autopilot import mailer, original, research, store
+from app.autopilot import hub, mailer, original, research, store
 from app.core.config import get_settings
 
 import maker  # noqa: E402  (studio put scripts/startup_daily on sys.path)
@@ -505,6 +505,7 @@ def revise_item(item_id: str, request: str) -> None:
     item["status"] = "review"
     log(note)
     store.save_item(item)
+    hub.push_item(item, log)
     subject, body = mailer.revised(item, note)
     mailer.send(subject, body, log)
 
@@ -600,7 +601,7 @@ def remake_item(item_id: str) -> None:
     repost_handles = {c["handle"].lower() for c in research.watched_channels() if c.get("reposts", True)}
     skip = {c["channel_id"] for c in store.list_channels() if (c["handle"] or "").lower() in repost_handles}
     try:
-        make_item(src, skip, item)
+        hub.push_item(make_item(src, skip, item))
     except Duplicate as d:
         item = store.get_item(item_id)
         item.update(status="failed", error=f"Same moment as a Short we already made ({d}).")
@@ -684,6 +685,7 @@ def run_daily(trigger: str = "schedule", count: Optional[int] = None) -> bool:
                 log(f"Skipped {src['title'][:50]!r}: same moment as a Short we already made ({d}).")
                 continue
             (made if item["status"] == "review" else failed).append(item)
+            hub.push_item(item, log)
             if item["status"] == "failed":
                 store.mark_source(src["video_id"], "skipped", item.get("error", ""))
             log(f"{'Ready' if item['status'] == 'review' else 'Failed'}: {item.get('hook_title') or src['title'][:60]}")
@@ -711,9 +713,11 @@ def run_daily(trigger: str = "schedule", count: Optional[int] = None) -> bool:
                     f"<p>{len(made)} Short(s) were made before it stopped.</p>", log)
         return True
     finally:
-        store.kv_set("run", {"running": False, "trigger": trigger, "started_at": started,
-                             "finished_at": store.now_iso(), "made": len(made), "failed": len(failed), "log": lines[-120:]})
+        state = {"running": False, "trigger": trigger, "started_at": started,
+                 "finished_at": store.now_iso(), "made": len(made), "failed": len(failed), "log": lines[-120:]}
+        store.kv_set("run", state)
         RUN_LOCK.release()
+        hub.push_run_state(state)
 
 
 def next_run_at() -> Optional[str]:
@@ -731,9 +735,22 @@ def next_run_at() -> Optional[str]:
 
 
 _last_postiz_retry = [datetime.min.replace(tzinfo=timezone.utc)]
+_last_hub_sync = [datetime.min.replace(tzinfo=timezone.utc)]
+
+
+def _start_revision(item_id: str, request: str) -> None:
+    in_background(revise_item, item_id, request)
+
+
+def _start_requested_run() -> None:
+    if not RUN_LOCK.locked():
+        in_background(run_daily, "manual")
 
 
 def _tick() -> None:
+    # The laptop picks up decisions, change requests and "Run now" from the online review page.
+    if hub.is_maker() and hub.due(_last_hub_sync):
+        in_background(hub.sync, _start_revision, _start_requested_run)
     # Approved Shorts that Postiz couldn't take yet: try again every 15 minutes (even when paused).
     if datetime.now(timezone.utc) - _last_postiz_retry[0] >= POSTIZ_RETRY_EVERY:
         _last_postiz_retry[0] = datetime.now(timezone.utc)
@@ -759,6 +776,8 @@ def recover_interrupted() -> None:
             item.update(status="failed", error="Interrupted (the studio was closed while making it).")
         elif item["status"] == "scheduling":
             item.update(status="approved", scheduled_at=None, error="Interrupted by a restart; it retries automatically.")
+        elif hub.is_maker():
+            item.update(status="review", change_taken=None, error=None)   # the hub still has the request
         else:
             item.update(status="review", error="Interrupted by a restart; ask for the change again.")
         store.save_item(item)

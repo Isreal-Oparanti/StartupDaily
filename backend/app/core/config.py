@@ -39,6 +39,15 @@ class Settings(BaseSettings):
     utc_offset_hours: int = 1                              # WAT = UTC+1, no daylight saving
     own_channel_id: str = "UC1OOsyVIRC_-TJmd6o_4twg"       # @startupsdaily, for the results in the email
 
+    # Where this copy runs:
+    #   "all"   one machine does everything (the default).
+    #   "hub"   an always-on server: the review page, approvals and Postiz. It never makes videos;
+    #           change requests and "Run now" wait there until the maker picks them up.
+    #   "maker" the laptop: researches, renders and handles change requests whenever it is on,
+    #           and sends every finished Short to the hub, so approving never needs the laptop.
+    studio_role: str = "all"
+    hub_url: str | None = None                             # maker only: the hub's base URL (PUBLIC_URL there)
+
     @property
     def youtube_data_api_key_value(self) -> str | None:
         return _secret(self.youtube_data_api_key)

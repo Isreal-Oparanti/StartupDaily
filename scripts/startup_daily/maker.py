@@ -56,6 +56,11 @@ def get_font(size: int):
         r"C:\Windows\Fonts\impact.ttf",   # Impact
         r"C:\Windows\Fonts\arialbd.ttf",  # Arial Bold
         r"C:\Windows\Fonts\segoeuib.ttf", # Segoe UI Bold
+        # The same fonts on a Linux server (Ubuntu package ttf-mscorefonts-installer).
+        "/usr/share/fonts/truetype/msttcorefonts/Arial_Black.ttf",
+        "/usr/share/fonts/truetype/msttcorefonts/Impact.ttf",
+        "/usr/share/fonts/truetype/msttcorefonts/Arial_Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ]
     for p in font_candidates:
         if os.path.exists(p):

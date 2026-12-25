@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import "@/lib/env";
+import { SESSION_COOKIE, loginRequired, verify } from "@/lib/session";
 
 const BACKEND_URL = (process.env.STUDIO_BACKEND_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
 
@@ -17,6 +18,14 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
   const origin = request.headers.get("origin");
   if (origin && new URL(origin).host !== request.headers.get("host")) {
     return NextResponse.json({ detail: "Cross-site request refused." }, { status: 403 });
+  }
+
+  // Online, the page is only for the owner: they sign in by opening a link from the email.
+  if (loginRequired() && !verify("session", request.cookies.get(SESSION_COOKIE)?.value)) {
+    return NextResponse.json(
+      { detail: "Please sign in: open the link in your latest Startup Daily email." },
+      { status: 401 },
+    );
   }
 
   const { path } = await context.params;

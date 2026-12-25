@@ -10,3 +10,6 @@ next-env.d.ts
 .pytest_cache/
 data/
 !.env.example
+
+# Server address for deploy/linux/push.sh
+deploy/linux/server.env

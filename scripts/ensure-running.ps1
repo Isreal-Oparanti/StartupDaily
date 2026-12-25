@@ -17,6 +17,7 @@ if (-not (Test-Path (Join-Path $root ".env"))) { throw "No .env yet. Run setup.b
 
 if (-not (Test-Port 8000)) {
     $python = (Get-Command python).Source
+    $env:PYTHONUTF8 = "1"   # titles with emoji must not crash the run (the hidden log is cp1252 otherwise)
     Start-Process -WindowStyle Hidden -FilePath $python `
         -ArgumentList "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000" `
         -WorkingDirectory (Join-Path $root "backend") `
