@@ -111,3 +111,25 @@ def test_approval_survives_postiz_being_down(temp_store, monkeypatch) -> None:
     saved = store.get_item(item["id"])
     assert saved["status"] == "scheduled" and saved["scheduled_at"] and not saved["error"]
     assert calls[0]["title"] == "Edited title #shorts"
+
+
+def test_a_short_is_uploaded_to_postiz_once_even_if_retries_overlap(temp_store, monkeypatch) -> None:
+    import threading
+    item = store.new_item(status="approved", source_id="a", hook_title="X", output_filename="x.mp4",
+                          meta={"title": "T #shorts", "synopsis": "s", "hashtags": [], "tags": []})
+    monkeypatch.setattr(pipeline, "postiz_up", lambda: (True, ""))
+    calls = []
+
+    def slow_schedule(**kw):
+        calls.append(kw)
+        import time
+        time.sleep(0.3)
+        return {"post_id": f"p{len(calls)}", "preview_url": "u", "scheduled_date": kw["scheduled_date_utc"]}
+
+    monkeypatch.setattr(pipeline.studio, "schedule_postiz_short", slow_schedule)
+    threads = [threading.Thread(target=pipeline.retry_approved) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(calls) == 1 and store.get_item(item["id"])["status"] == "scheduled"

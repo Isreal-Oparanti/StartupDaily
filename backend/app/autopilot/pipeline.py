@@ -531,6 +531,7 @@ def approve_item(item_id: str, edits: dict) -> None:
 
 
 POSTIZ_RETRY_EVERY = timedelta(minutes=15)
+POSTIZ_LOCK = threading.Lock()
 
 
 def postiz_up() -> tuple[bool, str]:
@@ -556,6 +557,15 @@ def push_to_postiz(item: dict) -> None:
     Schedules an approved Short in the next free slot. If Postiz is down, the Short stays
     'approved' and the daily clock tries again every 15 minutes; nothing for the owner to redo.
     """
+    with POSTIZ_LOCK:
+        # Approving and the 15-minute retry can fire together: only one may upload a Short.
+        fresh = store.get_item(item["id"])
+        if fresh and (fresh["status"] not in ("approved", "scheduling") or fresh.get("postiz_post_id")):
+            return
+        _push_to_postiz(item)
+
+
+def _push_to_postiz(item: dict) -> None:
     log = item_logger(item)
     meta = item.get("meta") or {}
     up, why = postiz_up()

@@ -571,10 +571,10 @@ Spoken Transcript:
 
 def upload_video_to_postiz(video_path: Path) -> dict:
     """
-    Uploads a local MP4 video file to Postiz's Cloudflare R2 storage:
-    1. Uploads video file to direct temporary host (Catbox).
-    2. Calls Postiz API POST /api/public/v1/upload-from-url to ingest directly into Postiz R2 storage.
-    Returns dict: {"id": media_id, "path": r2_path}
+    Uploads a finished MP4 straight into Postiz's media storage (POST /api/public/v1/upload).
+    No third-party file host in between: catbox.moe started refusing uploads ("412 Invalid
+    uploader"), and the review hub runs on the same server as Postiz anyway.
+    Returns dict: {"id": media_id, "path": public_url_of_the_file}
     """
     postiz_url, postiz_api_key, postiz_integration_id = _postiz_config()
     import requests
@@ -584,38 +584,18 @@ def upload_video_to_postiz(video_path: Path) -> dict:
 
     with open(video_path, "rb") as f:
         r = requests.post(
-            "https://catbox.moe/user/api.php",
-            data={"reqtype": "fileupload"},
-            files={"fileToUpload": f},
-            timeout=120,
+            f"{postiz_url}/api/public/v1/upload",
+            headers={"Authorization": postiz_api_key},
+            files={"file": (video_path.name, f, "video/mp4")},
+            timeout=900,
         )
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"Postiz media upload failed ({r.status_code}): {r.text[:300]}")
 
-    if r.status_code != 200 or not r.text.strip().startswith("http"):
-        raise RuntimeError(f"Direct media host upload failed ({r.status_code}): {r.text}")
-
-    catbox_url = r.text.strip()
-
-    postiz_headers = {
-        "Authorization": postiz_api_key,
-        "Content-Type": "application/json",
-    }
-    r2_resp = requests.post(
-        f"{postiz_url}/api/public/v1/upload-from-url",
-        headers=postiz_headers,
-        json={"url": catbox_url},
-        timeout=120,
-    )
-
-    if r2_resp.status_code not in (200, 201):
-        raise RuntimeError(f"Postiz media ingestion failed ({r2_resp.status_code}): {r2_resp.text}")
-
-    data = r2_resp.json()
-    r2_path = data.get("path")
-    media_id = data.get("id")
-    if not r2_path:
-        raise RuntimeError(f"Postiz returned invalid media path: {data}")
-
-    return {"id": media_id, "path": r2_path}
+    data = r.json()
+    if not data.get("path") or not data.get("id"):
+        raise RuntimeError(f"Postiz returned no media path: {str(data)[:300]}")
+    return {"id": data["id"], "path": data["path"]}
 
 
 def schedule_postiz_short(
