@@ -5,6 +5,7 @@ Startup Daily branded 9:16 template, dynamically prints episode title on the ora
 generates styled captions, and optionally schedules via Postiz.
 """
 
+import io
 import os
 import shutil
 import sys
@@ -657,6 +658,13 @@ def fitted_height(video_path: str, cropped_px: int = 0) -> int:
         return 608
 
 
+def _probe_size(video_path: str) -> Tuple[int, int]:
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                   "stream=width,height", "-of", "csv=p=0", str(video_path)], text=True)
+    w, h = (int(v) for v in out.strip().splitlines()[0].split(",")[:2])
+    return w, h
+
+
 def _ffpath(path: str) -> str:
     return path.replace("\\", "/").replace(":", "\\:")
 
@@ -695,6 +703,7 @@ def render_short(
     watermark_mask: Optional[str] = None,
     logo_badge: bool = True,
     filled_boxes: Optional[List[Tuple[int, int, int, int]]] = None,
+    check_image: Optional[str] = None,
 ):
     """
     Composites the full 1080x1920 video:
@@ -764,18 +773,29 @@ def render_short(
     v_display_bottom = v_display_top + rendered_h
     # In ASS with bottom alignment (Alignment=2), MarginV is measured from canvas bottom (1920)
     caption_margin_v = CANVAS_HEIGHT - (v_display_bottom - 45)
+    # Source pixels -> canvas pixels, for anything placed relative to the footage.
+    src_w, src_h = _probe_size(input_video)
+    if bounds:
+        map_scale, map_top, rows = CANVAS_WIDTH / max(1, total_w), eff_top, (eff_top, eff_bot)
+    else:
+        shown_h = max(1, src_h - crop_top_px - crop_bottom_px)
+        map_scale, map_top = min(CANVAS_WIDTH / max(1, src_w), WINDOW_HEIGHT / shown_h), crop_top_px
+        rows = (crop_top_px, crop_top_px + shown_h)
+    map_x = (CANVAS_WIDTH - round(src_w * map_scale)) // 2
+
+    def to_canvas(b):
+        return (int(map_x + b[0] * map_scale), int(v_display_top + (b[1] - map_top) * map_scale),
+                int(map_x + b[2] * map_scale), int(v_display_top + (b[3] - map_top) * map_scale))
+
     if logo_badge:
         over = None
-        if bounds and filled_boxes:
-            # A filled logo in the top-right of the footage (where our mark goes anyway): put the
-            # mark on that spot. Source pixels -> canvas (the footage is scaled to full width).
-            scale = CANVAS_WIDTH / max(1, total_w)
-            for b in sorted(filled_boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
-                cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
-                if cx > 0.6 * total_w and eff_top <= cy <= eff_top + 0.3 * crop_h:
-                    over = (int(b[0] * scale), int(v_display_top + (b[1] - eff_top) * scale),
-                            int(b[2] * scale), int(v_display_top + (b[3] - eff_top) * scale))
-                    break
+        # A filled logo in the top-right of the footage (where our mark goes anyway): put the
+        # mark on that spot, so the filled patch sits under our logo.
+        for b in sorted(filled_boxes or [], key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
+            cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+            if cx > 0.6 * src_w and rows[0] <= cy <= rows[0] + 0.3 * (rows[1] - rows[0]):
+                over = to_canvas(b)
+                break
         add_logo_badge(overlay_png, v_display_top, over=over)
     if ass_file and os.path.exists(ass_file):
         update_ass_margin_v(ass_file, caption_margin_v)
@@ -821,7 +841,60 @@ def render_short(
 
     subprocess.run(cmd, check=True)
     print(f"[+] Render complete: {output_video}")
+    if check_image and filled_boxes:
+        try:
+            make_logo_check(input_video, output_video, filled_boxes, to_canvas, rows, check_image)
+        except Exception as e:
+            print(f"[!] Logo check picture skipped ({e})")
     return output_video
+
+
+def _grab_region(video: str, at: float, box: Tuple[int, int, int, int]) -> Image.Image:
+    x0, y0, x1, y1 = box
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{at:.2f}", "-i", video, "-frames:v", "1",
+                          "-vf", f"crop={x1 - x0}:{y1 - y0}:{x0}:{y0}", "-f", "image2", "-c:v", "png", "pipe:1"],
+                         capture_output=True, timeout=60, check=True).stdout
+    return Image.open(io.BytesIO(out)).convert("RGB")
+
+
+def make_logo_check(input_video: str, output_video: str, boxes: List[Tuple[int, int, int, int]], to_canvas,
+                    rows: Tuple[int, int], out_jpg: str, moments=(0.12, 0.5, 0.88)) -> str:
+    """
+    A picture for the review page: each removed logo's spot (with some picture around it) in the
+    source and in the finished Short, side by side, at three moments, so the owner can check the
+    removal in a second.
+    """
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                   output_video], text=True)
+    dur = float(out.strip())
+    src_w, _ = _probe_size(input_video)
+    cell, gap, head = 340, 8, 44
+    biggest = sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)[:2]
+    pairs = []
+    for x0, y0, x1, y1 in biggest:
+        m = max(x1 - x0, y1 - y0) // 2 + 24
+        sb = (max(0, x0 - m), max(rows[0], y0 - m), min(src_w, x1 + m), min(rows[1], y1 + m))
+        cb = to_canvas(sb)
+        cb = (max(0, cb[0]), max(0, cb[1]), min(CANVAS_WIDTH, cb[2]), min(CANVAS_HEIGHT, cb[3]))
+        for t in moments:
+            before, after = _grab_region(input_video, dur * t, sb), _grab_region(output_video, dur * t, cb)
+            h = round(cell * before.height / max(1, before.width))
+            pairs.append((before.resize((cell, h), Image.Resampling.LANCZOS), after.resize((cell, h), Image.Resampling.LANCZOS)))
+    width = 2 * cell + 3 * gap
+    height = head + sum(b.height + gap for b, _ in pairs) + gap
+    sheet = Image.new("RGB", (width, height), (17, 17, 20))
+    draw = ImageDraw.Draw(sheet)
+    font = get_font(22)
+    draw.text((gap + 10, 10), "BEFORE", font=font, fill=(161, 161, 170))
+    draw.text((2 * gap + cell + 10, 10), "AFTER", font=font, fill=(255, 107, 0))
+    y = head
+    for before, after in pairs:
+        sheet.paste(before, (gap, y))
+        sheet.paste(after, (2 * gap + cell, y))
+        y += before.height + gap
+    sheet.save(out_jpg, quality=86)
+    print(f"[*] Logo check picture: {out_jpg}")
+    return out_jpg
 
 
 if __name__ == "__main__":

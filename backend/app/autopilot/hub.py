@@ -46,11 +46,11 @@ def is_maker() -> bool:
 
 # ---------- hub side ----------
 
-VIDEO_NAME = re.compile(r"^startup_daily_[A-Za-z0-9_]+\.mp4$")
+VIDEO_NAME = re.compile(r"^startup_daily_[A-Za-z0-9_]+\.(mp4|jpg)$")   # a Short, or its logo check picture
 
 
 def video_path(name: str) -> Path:
-    """Where the hub keeps a Short's video; only our own file names are accepted."""
+    """Where the hub keeps a Short's video (or its logo check picture); only our own file names are accepted."""
     if not VIDEO_NAME.match(name):
         raise ValueError("bad video name")
     return studio.OUTPUT_DIR / name
@@ -61,9 +61,10 @@ def receive_item(item: dict) -> dict:
     have = store.get_item(item["id"])
     if have and have["status"] in DECIDED:
         return have                      # decided here while the maker worked: keep the decision
-    old, new = (have or {}).get("output_filename"), item.get("output_filename")
-    if old and new and old != new and VIDEO_NAME.match(old):
-        video_path(old).unlink(missing_ok=True)
+    for field in ("output_filename", "check_image"):
+        old, new = (have or {}).get(field), item.get(field)
+        if old and old != new and VIDEO_NAME.match(old) and (new or field == "check_image"):
+            video_path(old).unlink(missing_ok=True)
     for key in ("pending_change", "change_taken", "hub_dirty"):
         item.pop(key, None)
     store.save_item(item)
@@ -91,14 +92,15 @@ def push_item(item: dict, log=print) -> bool:
     """Sends a finished Short to the hub. Failures are logged and retried by the next sync."""
     if not is_maker() or item.get("status") not in ("review", "failed"):
         return False
-    video = studio.OUTPUT_DIR / item["output_filename"] if item.get("output_filename") else None
+    files = [studio.OUTPUT_DIR / item[k] for k in ("output_filename", "check_image") if item.get(k)]
     item["hub_dirty"] = True             # cleared once the hub has it; the next sync retries until then
     store.save_item(item)
     try:
-        if video and video.exists():
-            with open(video, "rb") as f:
-                requests.put(_url(f"/sync/video/{video.name}"), headers=_headers(), data=f,
-                             timeout=900).raise_for_status()
+        for path in files:
+            if path.exists():
+                with open(path, "rb") as f:
+                    requests.put(_url(f"/sync/video/{path.name}"), headers=_headers(), data=f,
+                                 timeout=900).raise_for_status()
         r = requests.post(_url("/sync/items"), headers=_headers(), json=item, timeout=60)
         r.raise_for_status()
         item["hub_dirty"] = False

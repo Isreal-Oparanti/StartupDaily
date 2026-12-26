@@ -142,4 +142,6 @@ def web_video(name: str, sd_session: Optional[str] = Cookie(default=None)):
         raise HTTPException(status_code=404, detail="Not found.")
     if not path.exists():
         raise HTTPException(status_code=404, detail="Video not here yet.")
+    if path.suffix == ".jpg":
+        return FileResponse(str(path), media_type="image/jpeg")   # the logo before/after picture
     return FileResponse(str(path), media_type="video/mp4")   # supports Range, so the player can seek

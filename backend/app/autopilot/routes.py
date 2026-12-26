@@ -15,7 +15,7 @@ router = APIRouter(dependencies=[Depends(require_studio_key)])
 PUBLIC_FIELDS = ("id", "created_at", "updated_at", "status", "source_id", "source_url", "source_title", "source_channel",
                  "source_views", "source_outlier", "source_duration", "why", "mode", "original", "original_unavailable",
                  "clip_start", "clip_end", "clip_height", "speaker", "hook_title", "meta", "settings", "output_filename", "feedback",
-                 "scheduled_at", "scheduled_human", "postiz_preview_url", "error", "log", "version")
+                 "scheduled_at", "scheduled_human", "postiz_preview_url", "error", "log", "version", "check_image")
 
 
 def public(item: dict, full: bool = False) -> dict:

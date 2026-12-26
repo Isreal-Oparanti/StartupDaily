@@ -301,15 +301,20 @@ def render(item: dict, log: Callable[[str], None]) -> None:
             log(f"Watermark check failed ({e}); rendering without removal.")
 
     name = f"startup_daily_{item['id']}" + (f"_v{item['version']}" if item["version"] else "") + ".mp4"
+    check = name.removesuffix(".mp4") + "_check.jpg"
     log("Rendering in the Startup Daily template...")
     maker.render_short(input_video=clip, output_video=str(studio.OUTPUT_DIR / name), title=item["hook_title"],
                        auto_crop_letterbox=True, add_captions=bool(st.get("captions")),
                        ass_file_override=item.get("ass_path"), watermark_mask=mask, logo_badge=st.get("logo", True),
-                       filled_boxes=boxes if mask else None)
-    old = item.get("output_filename")
+                       filled_boxes=boxes if mask else None, check_image=str(studio.OUTPUT_DIR / check) if mask else None)
+    old, old_check = item.get("output_filename"), item.get("check_image")
     item["output_filename"] = name
+    # The logo before/after picture for the review page (only when a logo was removed).
+    item["check_image"] = check if mask and (studio.OUTPUT_DIR / check).exists() else None
     if old and old != name:
         (studio.OUTPUT_DIR / old).unlink(missing_ok=True)
+    if old_check and old_check != item["check_image"]:
+        (studio.OUTPUT_DIR / old_check).unlink(missing_ok=True)
 
 
 def make_item(src: dict, skip_channels: set[str], item: Optional[dict] = None) -> dict:
@@ -679,6 +684,8 @@ def cleanup_old_work(log: Callable[[str], None]) -> None:
             shutil.rmtree(WORK_DIR / item["id"], ignore_errors=True)
         if item["status"] != "scheduled" and updated < cutoff_video and item.get("output_filename"):
             (studio.OUTPUT_DIR / item["output_filename"]).unlink(missing_ok=True)
+            if item.get("check_image"):
+                (studio.OUTPUT_DIR / item["check_image"]).unlink(missing_ok=True)
 
 
 def is_network_error(e: BaseException) -> bool:

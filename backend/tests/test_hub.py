@@ -121,3 +121,34 @@ def test_hub_page_signs_in_from_the_email_link_only(temp_store, monkeypatch) -> 
     assert "Startup Daily" in client.get("/review/abc").text
     # Only our own video names, and only for a signed-in owner.
     assert client.get("/web/video/..%2F..%2F.env").status_code == 404
+
+
+def test_hub_keeps_the_logo_check_picture_and_drops_the_old_one(temp_store, monkeypatch) -> None:
+    from fastapi import FastAPI
+    from app import hub_web
+    _as(monkeypatch, "hub", public_url="https://studio.example")
+    for mod in (login, hub_web):
+        monkeypatch.setattr(mod, "get_settings", hub.get_settings)
+    client = TestClient(app)
+    for name in ("startup_daily_abc.mp4", "startup_daily_abc_check.jpg", "startup_daily_abc_v1.mp4", "startup_daily_abc_v1_check.jpg"):
+        assert client.put(f"/api/v1/autopilot/sync/video/{name}", content=name.encode(), headers=KEY).status_code == 200
+    item = {"id": "abc", "status": "review", "created_at": "2026-12-25T00:00:00Z", "feedback": [], "source_id": "a",
+            "output_filename": "startup_daily_abc.mp4", "check_image": "startup_daily_abc_check.jpg"}
+    client.post("/api/v1/autopilot/sync/items", json=item, headers=KEY)
+    # A remake replaces both files: the old video and the old picture are deleted.
+    client.post("/api/v1/autopilot/sync/items", headers=KEY,
+                json=dict(item, output_filename="startup_daily_abc_v1.mp4", check_image="startup_daily_abc_v1_check.jpg"))
+    assert not (temp_store / "startup_daily_abc.mp4").exists() and not (temp_store / "startup_daily_abc_check.jpg").exists()
+    # A remake with no logo removed has no picture: the old one goes too.
+    client.post("/api/v1/autopilot/sync/items", headers=KEY, json=dict(item, output_filename="startup_daily_abc_v1.mp4", check_image=None))
+    assert not (temp_store / "startup_daily_abc_v1_check.jpg").exists() and (temp_store / "startup_daily_abc_v1.mp4").exists()
+
+    web = FastAPI()
+    web.include_router(hub_web.router)
+    page = TestClient(web, base_url="https://studio.example")
+    page.get(f"/api/login?t={login.login_token()}&next=/review", follow_redirects=False)
+    client.post("/api/v1/autopilot/sync/items", headers=KEY, json=dict(item, check_image="startup_daily_abc_v2_check.jpg"))
+    assert page.get("/web/api/items/abc").json()["check_image"] == "startup_daily_abc_v2_check.jpg"
+    (temp_store / "startup_daily_abc_v2_check.jpg").write_bytes(b"JPG")
+    res = page.get("/web/video/startup_daily_abc_v2_check.jpg")
+    assert res.status_code == 200 and res.headers["content-type"] == "image/jpeg"

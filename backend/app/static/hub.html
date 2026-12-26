@@ -124,6 +124,9 @@ async function showItem(id) {
   app.innerHTML = `
     <div class="row" style="margin-bottom:10px"><div class="grow title" style="font-size:17px">${esc(i.hook_title || i.source_title)}</div>${chip(i.status)}</div>
     ${i.video_url || i.output_filename ? `<video src="/web/video/${esc(i.output_filename)}" controls playsinline preload="metadata"></video>` : ""}
+    ${i.check_image ? `<div class="card" style="margin-top:12px"><div class="muted" style="margin-bottom:8px">Logo check: the reposter's logo spot before and after, at three moments. Tap to zoom.</div>
+      <a href="/web/video/${esc(i.check_image)}" target="_blank" rel="noopener"><img src="/web/video/${esc(i.check_image)}" alt="Logo spot before and after" style="width:100%;border-radius:10px;display:block"></a></div>`
+      : i.mode === "refurbish" && i.output_filename ? `<div class="card muted" style="margin-top:12px">Logo check: no reposter logo was found on this one, so nothing was removed.</div>` : ""}
     <div class="card" style="margin-top:12px"><div class="muted">${proof(i)}</div>
       ${footage(i) ? `<div class="muted">${footage(i)}</div>` : ""}
       ${i.source_url ? `<div class="muted"><a style="color:#fdba74" href="${esc(i.source_url)}" target="_blank" rel="noopener">The proven Short</a>${i.original ? ` · <a style="color:#fdba74" href="https://www.youtube.com/watch?v=${esc(i.original.video_id)}" target="_blank" rel="noopener">The full video</a>` : ""}</div>` : ""}</div>
