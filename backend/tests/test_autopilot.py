@@ -133,3 +133,26 @@ def test_a_short_is_uploaded_to_postiz_once_even_if_retries_overlap(temp_store, 
     for t in threads:
         t.join()
     assert len(calls) == 1 and store.get_item(item["id"])["status"] == "scheduled"
+
+
+def test_a_run_cut_off_by_the_internet_retries_quietly_then_emails_once(temp_store, monkeypatch) -> None:
+    import requests
+    mails = []
+    monkeypatch.setattr(pipeline.mailer, "send", lambda subject, body, log=None: mails.append(subject) or True)
+    monkeypatch.setattr(pipeline.hub, "push_run_state", lambda state: None)
+    monkeypatch.setattr(pipeline, "wait_for_internet", lambda log: None)
+    monkeypatch.setattr(pipeline, "maybe_update_ytdlp", lambda log: None)
+
+    def offline(log):
+        raise requests.ConnectionError("Connection aborted (10054)")
+
+    monkeypatch.setattr(pipeline.research, "refresh_sources", offline)
+    pipeline.run_daily()
+    retry = pipeline.pending_retry()
+    assert retry and retry["tries"] == 1 and not mails
+
+    pipeline.run_daily("retry")
+    assert pipeline.pending_retry()["tries"] == 2 and not mails
+    pipeline.run_daily("retry")
+    assert pipeline.pending_retry() is None
+    assert mails == ["Startup Daily autopilot: today's run failed"]

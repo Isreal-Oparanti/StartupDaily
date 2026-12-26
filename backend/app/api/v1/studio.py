@@ -229,6 +229,7 @@ def grab_frame_jpeg(video_path: Path, at: float = 0.25, rows: Optional[tuple[int
 
 WATERMARK_PROMPT = """List every WATERMARK in this video frame: channel names, logos, handles (@name), website URLs or "Source:" credits added on top of the footage by an editor.
 Do NOT include subtitles/captions of speech, and do NOT include anything that is physically part of the filmed scene (signs, screens, clothing).
+Do NOT include the original event's or broadcaster's own branding that came with the footage: the name of the conference, summit, show or newspaper it was filmed at (e.g. "The New York Times DealBook Summit", "TED", a stage backdrop) or a name tag of the speaker. Only marks of a channel that re-uploaded it.
 Return ONLY JSON: [{"label": "...", "box_2d": [ymin, xmin, ymax, xmax]}] with coordinates normalised to 0-1000. Return [] if there is none."""
 
 

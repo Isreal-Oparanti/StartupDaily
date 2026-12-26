@@ -142,6 +142,8 @@ def sync(start_revision, start_run) -> None:
         for item in store.list_items(["review", "failed"], limit=100):
             if item.get("hub_dirty"):
                 push_item(item)
+    except (requests.ConnectionError, requests.Timeout) as e:
+        print(f"[hub] offline, will sync later: {type(e).__name__}")   # no traceback every 3 minutes
     except Exception:
         traceback.print_exc()
     finally:

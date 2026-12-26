@@ -1,6 +1,7 @@
 """Small YouTube Data API v3 client (API key only, read-only public data)."""
 
 import re
+import time
 from typing import Iterable, Optional
 
 import requests
@@ -22,7 +23,15 @@ def _key() -> str:
 
 
 def get(path: str, **params) -> dict:
-    resp = requests.get(f"{API}/{path}", params={**params, "key": _key()}, timeout=20)
+    # A dropped connection (Wi-Fi waking up, a reset) is retried before giving up.
+    for attempt in range(3):
+        try:
+            resp = requests.get(f"{API}/{path}", params={**params, "key": _key()}, timeout=20)
+            break
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == 2:
+                raise
+            time.sleep(10 * (attempt + 1))
     if resp.status_code != 200:
         try:
             reason = resp.json()["error"]["message"]

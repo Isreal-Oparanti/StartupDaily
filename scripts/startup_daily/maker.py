@@ -45,7 +45,8 @@ TITLE_BAR_RIGHT = 860
 # Quality pass on the footage: a light denoise takes out compression blocks so they aren't
 # enlarged, Lanczos scales more sharply than the default, and contrast-adaptive sharpening
 # restores edges without halos. Measured on a 720p source: visibly crisper, ~1.7x encode time.
-ENHANCE_BEFORE_SCALE = "hqdn3d=1.5:1.5:6:6"
+# The temporal part is kept low: at 6 it smeared motion on soft reposts (owner: "smudged").
+ENHANCE_BEFORE_SCALE = "hqdn3d=1.2:1.2:2:2"
 ENHANCE_AFTER_SCALE = "cas=0.6"
 
 
@@ -572,8 +573,9 @@ def _solid_shape(outline: np.ndarray, core: Tuple[int, int, int, int]) -> np.nda
             circle = Image.new("L", (shape.shape[1], shape.shape[0]), 0)
             ImageDraw.Draw(circle).ellipse((bx0 - 2, by0 - 2, bx1 + 2, by1 + 2), fill=255)
             shape = shape | (np.array(circle) > 0)
-    # A little extra all round covers the soft anti-aliased rim.
-    grown = Image.fromarray((shape * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(5))
+    # Extra all round covers the soft anti-aliased rim and glow (2px left a faint ring of a
+    # see-through badge behind).
+    grown = Image.fromarray((shape * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(9))
     return np.array(grown) > 0
 
 
@@ -605,17 +607,26 @@ def _convex_hull_mask(pixels: np.ndarray) -> np.ndarray:
     return np.array(img) > 0
 
 
-def add_logo_badge(overlay_png: str, footage_top: int, height: int = 104, inset: int = 30):
+def add_logo_badge(overlay_png: str, footage_top: int, height: int = 104, inset: int = 30,
+                   over: Optional[Tuple[int, int, int, int]] = None):
     """
     Puts the SD mark in the top-right corner of the footage, with a soft shadow so it stays
     readable over bright scenes. Same place every video, so viewers learn to spot it.
+    over: canvas box of a repost logo we filled in that corner; the mark sits right on that
+    spot (and about its size), so the filled patch is hidden under our logo.
     """
     if not LOGO_MARK_PATH.exists():
         print(f"[!] Logo badge skipped: {LOGO_MARK_PATH.name} missing (run make_logo_assets.py)")
         return
     mark = Image.open(LOGO_MARK_PATH).convert("RGBA")
+    if over:
+        height = max(90, min(150, over[3] - over[1]))
     mark = mark.resize((round(mark.width * height / mark.height), height), Image.Resampling.LANCZOS)
     x, y = CANVAS_WIDTH - inset - mark.width, footage_top + inset
+    if over:
+        cx, cy = (over[0] + over[2]) // 2, (over[1] + over[3]) // 2
+        x = max(8, min(CANVAS_WIDTH - 8 - mark.width, cx - mark.width // 2))
+        y = max(footage_top + 8, cy - mark.height // 2)
 
     alpha = mark.getchannel("A")
     shadow = Image.new("RGBA", mark.size, (0, 0, 0, 0))
@@ -646,6 +657,32 @@ def fitted_height(video_path: str, cropped_px: int = 0) -> int:
         return 608
 
 
+def _ffpath(path: str) -> str:
+    return path.replace("\\", "/").replace(":", "\\:")
+
+
+def even_rows(top: int, bottom: int) -> Tuple[int, int]:
+    """Crop rows ffmpeg keeps exactly for yuv420 video (it rounds odd offsets and heights down)."""
+    top += top % 2
+    return top, top + (bottom - top) // 2 * 2
+
+
+def crop_watermark_mask(mask_png: str, top: int, bottom: int, out_png: str) -> Optional[str]:
+    """
+    The fill mask for the footage rows only (what removelogo sees after the crop). The fill
+    stays a few pixels inside the edges, where removelogo has no picture on one side.
+    Returns out_png, or None if no watermark is inside the footage.
+    """
+    m = np.array(Image.open(mask_png).convert("L"))[top:bottom] > 127
+    edge = 4
+    m[:edge, :] = m[-edge:, :] = False
+    m[:, :edge] = m[:, -edge:] = False
+    if not m.any():
+        return None
+    Image.fromarray((m * 255).astype(np.uint8)).save(out_png)
+    return out_png
+
+
 def render_short(
     input_video: str,
     output_video: str,
@@ -656,7 +693,8 @@ def render_short(
     add_captions: bool = False,
     ass_file_override: Optional[str] = None,
     watermark_mask: Optional[str] = None,
-    logo_badge: bool = True
+    logo_badge: bool = True,
+    filled_boxes: Optional[List[Tuple[int, int, int, int]]] = None,
 ):
     """
     Composites the full 1080x1920 video:
@@ -689,17 +727,24 @@ def render_short(
     bounds = detect_video_bounds(input_video) if auto_crop_letterbox else None
 
     video_filters = []
-    if watermark_mask and os.path.exists(watermark_mask):
-        # Fill the watermark first, on the untouched source, where the mask was measured
-        mask_escaped = watermark_mask.replace("\\", "/").replace(":", "\\:")
-        video_filters.append(f"removelogo=f='{mask_escaped}'")
+    has_mask = bool(watermark_mask and os.path.exists(watermark_mask))
     if bounds:
         top_y, bot_y, total_h, total_w = bounds
         # Apply any manual fine-tuning offsets
         eff_top = min(total_h - 100, top_y + crop_top_px)
         eff_bot = max(eff_top + 100, bot_y - crop_bottom_px)
+        eff_top, eff_bot = even_rows(eff_top, eff_bot)
         crop_h = eff_bot - eff_top
         video_filters.append(f"crop=iw:{crop_h}:0:{eff_top}")
+        # Fill the watermark AFTER cutting out the footage: on the full frame the fill also
+        # draws from the black/backdrop around the footage and leaves a dark smudge.
+        if has_mask:
+            cropped = crop_watermark_mask(watermark_mask, eff_top, eff_bot, os.path.join(temp_dir, "mask.png"))
+            if cropped:
+                video_filters.append(f"removelogo=f='{_ffpath(cropped)}'")
+    elif has_mask:
+        video_filters.append(f"removelogo=f='{_ffpath(watermark_mask)}'")
+    if bounds:
         # Scale clean video to fill width (1080px)
         video_filters.append(ENHANCE_BEFORE_SCALE)
         video_filters.append(f"scale={CANVAS_WIDTH}:-2:flags=lanczos")
@@ -720,7 +765,18 @@ def render_short(
     # In ASS with bottom alignment (Alignment=2), MarginV is measured from canvas bottom (1920)
     caption_margin_v = CANVAS_HEIGHT - (v_display_bottom - 45)
     if logo_badge:
-        add_logo_badge(overlay_png, v_display_top)
+        over = None
+        if bounds and filled_boxes:
+            # A filled logo in the top-right of the footage (where our mark goes anyway): put the
+            # mark on that spot. Source pixels -> canvas (the footage is scaled to full width).
+            scale = CANVAS_WIDTH / max(1, total_w)
+            for b in sorted(filled_boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
+                cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+                if cx > 0.6 * total_w and eff_top <= cy <= eff_top + 0.3 * crop_h:
+                    over = (int(b[0] * scale), int(v_display_top + (b[1] - eff_top) * scale),
+                            int(b[2] * scale), int(v_display_top + (b[3] - eff_top) * scale))
+                    break
+        add_logo_badge(overlay_png, v_display_top, over=over)
     if ass_file and os.path.exists(ass_file):
         update_ass_margin_v(ass_file, caption_margin_v)
 

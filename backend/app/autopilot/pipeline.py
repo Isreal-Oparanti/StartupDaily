@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+import requests
+
 from app.api.v1 import studio
 from app.autopilot import hub, mailer, original, research, store
 from app.core.config import get_settings
@@ -30,6 +32,9 @@ import maker  # noqa: E402  (studio put scripts/startup_daily on sys.path)
 WORK_DIR = studio.OUTPUT_DIR / "autopilot"
 RUN_LOCK = threading.Lock()
 YTDLP_UPDATE_EVERY = timedelta(days=7)
+NET_WAIT_SECONDS = 15 * 60        # after waking, Wi-Fi can take minutes to come back
+NET_TRIES = 3                     # a run cut off by the internet is tried this many times a day
+NET_RETRY_GAP = timedelta(minutes=20)
 WHISPER_MODEL = "small.en"  # already on this laptop; more accurate than "base" for names
 
 
@@ -180,26 +185,32 @@ def transcribe(item: dict, log: Callable[[str], None]) -> str:
 
 
 def _filled_frame(clip: str, mask: str, at: float, rows: Optional[tuple[int, int]]) -> Optional[bytes]:
-    """One frame with the watermark fill applied (only the footage rows), as JPEG for Gemini."""
+    """One frame of the footage with the watermark fill applied, exactly as the render does it, as JPEG."""
+    import tempfile
     dur = clip_duration(clip)
-    mask_arg = mask.replace("\\", "/").replace(":", "\\:")
-    crop = f"crop=iw:{rows[1] - rows[0]}:0:{rows[0]}," if rows else ""
-    res = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{dur * at:.2f}", "-i", clip, "-vframes", "1",
-                          "-vf", f"removelogo=f='{mask_arg}',{crop}scale=720:-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1"],
-                         capture_output=True, timeout=60)
+    with tempfile.TemporaryDirectory() as td:
+        if rows:
+            rows = maker.even_rows(*rows)
+            fill = maker.crop_watermark_mask(mask, rows[0], rows[1], str(Path(td) / "mask.png"))
+            vf = f"crop=iw:{rows[1] - rows[0]}:0:{rows[0]}," + (f"removelogo=f='{maker._ffpath(fill)}'," if fill else "")
+        else:
+            vf = f"removelogo=f='{maker._ffpath(mask)}',"
+        res = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{dur * at:.2f}", "-i", clip, "-vframes", "1",
+                              "-vf", vf + "scale=720:-2", "-f", "image2", "-c:v", "mjpeg", "pipe:1"],
+                             capture_output=True, timeout=60)
     return res.stdout or None
 
 
-def check_fill(clip: str, mask: str, boxes: list, rows: Optional[tuple[int, int]], log: Callable[[str], None]) -> None:
+def check_fill(clip: str, mask: str, boxes: list, rows: Optional[tuple[int, int]], log: Callable[[str], None]) -> list:
     """
-    Looks at the cleaned frames again. If Gemini still sees a mark where one was filled (its first
-    box was off, so part of a badge survived), the whole area of both boxes is filled instead.
+    Looks at the cleaned frames again and returns the areas where Gemini still sees a mark (its
+    first box was off, or the logo is animated); the caller fills those whole areas.
     """
     from PIL import Image, ImageDraw
     w, h = Image.open(mask).size
     y0, y1 = rows if rows else (0, h)
     leftovers = []
-    for at in (0.3, 0.7):
+    for at in (0.12, 0.5, 0.88):
         frame = _filled_frame(clip, mask, at, rows)
         if not frame:
             continue
@@ -211,13 +222,17 @@ def check_fill(clip: str, mask: str, boxes: list, rows: Optional[tuple[int, int]
                     leftovers.append((min(box[0], ob[0]), min(box[1], ob[1]), max(box[2], ob[2]), max(box[3], ob[3])))
     if not leftovers:
         log("Checked the cleaned frames: no watermark left.")
-        return
+    return leftovers
+
+
+def fill_whole_area(mask: str, areas: list) -> None:
+    from PIL import Image, ImageDraw
     img = Image.open(mask).convert("L")
+    w, h = img.size
     draw = ImageDraw.Draw(img)
-    for x0, y0b, x1, y1b in leftovers:
+    for x0, y0b, x1, y1b in areas:
         draw.rectangle((max(4, x0 - 6), max(4, y0b - 6), min(w - 5, x1 + 6), min(h - 5, y1b + 6)), fill=255)
     img.save(mask)
-    log("Part of a watermark was still visible after filling; filled its whole area.")
 
 
 def _frame_size(clip: str) -> tuple[int, int]:
@@ -251,7 +266,7 @@ def remembered_marks(item: dict, clip: str, rows: Optional[tuple[int, int]]) -> 
 
 def render(item: dict, log: Callable[[str], None]) -> None:
     clip, st = item["clip_path"], item["settings"]
-    mask = None
+    mask, boxes = None, []
     if st.get("remove_watermark", True) and has_gemini():
         try:
             bounds = maker.detect_video_bounds(clip)
@@ -261,19 +276,23 @@ def render(item: dict, log: Callable[[str], None]) -> None:
             if not marks and repost:
                 marks = studio.find_watermarks(Path(clip), rows)  # Gemini sometimes misses it; look again
             mask_path = str(WORK_DIR / item["id"] / f"mask_v{item['version']}.png")
+            boxes = [b for _, b in marks]
             if marks:
-                log("Watermarks found: " + ", ".join(f"'{label}'" for label, _ in marks) + "; filling them in.")
+                log("Watermarks found: " + ", ".join(f"'{label}'" for label, _ in marks) + ".")
                 if repost:
-                    remember_marks(item, [b for _, b in marks], clip, rows)
-                mask = maker.build_watermark_mask(clip, [b for _, b in marks], mask_path)
-                if mask:
-                    check_fill(clip, mask, [b for _, b in marks], rows, log)
+                    remember_marks(item, boxes, clip, rows)
             elif repost and (known := remembered_marks(item, clip, rows)):
-                # Reposters put their logo in the same place on every Short: check there too.
-                mask = maker.build_watermark_mask(clip, known, mask_path, require_edges=True)
+                # Reposters put their logo in the same place on every Short: deal with it there too.
+                boxes = known
+                log(f"Dealing with {item['source_channel']}'s logo where it usually sits.")
+            if boxes:
+                mask = maker.build_watermark_mask(clip, boxes, mask_path, require_edges=not marks)
                 if mask:
-                    log(f"Filled {item['source_channel']}'s logo where it usually sits.")
-                    check_fill(clip, mask, known, rows, log)
+                    log(f"Filling {len(boxes)} watermark(s) from the picture around them.")
+                    left = check_fill(clip, mask, boxes, rows, log)
+                    if left:
+                        fill_whole_area(mask, left)
+                        log("Part of a watermark was still visible after filling (an animated logo); filled its whole area.")
                 else:
                     log("No watermark found.")
             else:
@@ -285,7 +304,8 @@ def render(item: dict, log: Callable[[str], None]) -> None:
     log("Rendering in the Startup Daily template...")
     maker.render_short(input_video=clip, output_video=str(studio.OUTPUT_DIR / name), title=item["hook_title"],
                        auto_crop_letterbox=True, add_captions=bool(st.get("captions")),
-                       ass_file_override=item.get("ass_path"), watermark_mask=mask, logo_badge=st.get("logo", True))
+                       ass_file_override=item.get("ass_path"), watermark_mask=mask, logo_badge=st.get("logo", True),
+                       filled_boxes=boxes if mask else None)
     old = item.get("output_filename")
     item["output_filename"] = name
     if old and old != name:
@@ -661,6 +681,34 @@ def cleanup_old_work(log: Callable[[str], None]) -> None:
             (studio.OUTPUT_DIR / item["output_filename"]).unlink(missing_ok=True)
 
 
+def is_network_error(e: BaseException) -> bool:
+    return isinstance(e, (requests.ConnectionError, requests.Timeout))
+
+
+def wait_for_internet(log: Callable[[str], None], max_wait: float = NET_WAIT_SECONDS) -> None:
+    """The run often starts the moment the laptop wakes, before Wi-Fi is back: wait for it."""
+    deadline = time.monotonic() + max_wait
+    said = False
+    while True:
+        try:
+            requests.head("https://www.googleapis.com/", timeout=10)
+            if said:
+                log("Internet is back.")
+            return
+        except requests.RequestException:
+            if time.monotonic() >= deadline:
+                raise requests.ConnectionError(f"No internet for {int(max_wait // 60)} minutes.")
+            if not said:
+                log("No internet yet (the laptop probably just woke up); waiting for it.")
+                said = True
+            time.sleep(30)
+
+
+def pending_retry() -> Optional[dict]:
+    retry = store.kv_get("run_retry")
+    return retry if retry and retry.get("day") == local_today() and retry.get("at") else None
+
+
 def run_daily(trigger: str = "schedule", count: Optional[int] = None) -> bool:
     if not RUN_LOCK.acquire(blocking=False):
         return False
@@ -679,6 +727,7 @@ def run_daily(trigger: str = "schedule", count: Optional[int] = None) -> bool:
         per_day = count or settings.autopilot_per_day
         store.kv_set("last_run_day", local_today())
         log(f"Run started ({trigger}).")
+        wait_for_internet(log)
         maybe_update_ytdlp(log)
         research.refresh_sources(log)
         repost_handles = {c["handle"].lower() for c in research.watched_channels() if c.get("reposts", True)}
@@ -713,11 +762,25 @@ def run_daily(trigger: str = "schedule", count: Optional[int] = None) -> bool:
         if results:
             store.kv_set("results_snapshot", {v["video_id"]: v["views"] for v in results})
         cleanup_old_work(log)
+        store.kv_set("run_retry", None)
         log(f"Done: {len(made)} ready for review, {len(failed)} failed.")
         return True
     except Exception as e:
         traceback.print_exc()
         log(f"Run failed: {e}")
+        before = store.kv_get("run_retry") or {}
+        tries = (before.get("tries", 0) if before.get("day") == local_today() else 0) + 1
+        if is_network_error(e) and not made and tries < NET_TRIES:
+            # The internet dropped: no email, just try again a bit later.
+            at = datetime.now(timezone.utc) + NET_RETRY_GAP
+            store.kv_set("run_retry", {"day": local_today(), "tries": tries, "at": at.isoformat()})
+            log(f"The internet dropped; trying again at {at.astimezone(local_tz()):%H:%M} "
+                f"(try {tries + 1} of {NET_TRIES}).")
+            return True
+        store.kv_set("run_retry", None)
+        if is_network_error(e):
+            e = RuntimeError(f"No working internet after {tries} tries ({e}). "
+                             "It runs again tomorrow, or press Run now on the review page.")
         mailer.send("Startup Daily autopilot: today's run failed",
                     f"<p>The run stopped with this error:</p><pre>{str(e)[:800]}</pre>"
                     f"<p>{len(made)} Short(s) were made before it stopped.</p>", log)
@@ -734,6 +797,9 @@ def next_run_at() -> Optional[str]:
     settings = get_settings()
     if not settings.autopilot_enabled or store.kv_get("paused", False):
         return None
+    retry = pending_retry()
+    if retry:
+        return iso_z(datetime.fromisoformat(retry["at"]))
     hh, mm = (int(x) for x in settings.autopilot_run_at.split(":"))
     now = datetime.now(local_tz())
     run = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
@@ -768,6 +834,10 @@ def _tick() -> None:
             in_background(retry_approved)
     settings = get_settings()
     if not settings.autopilot_enabled or store.kv_get("paused", False) or RUN_LOCK.locked():
+        return
+    retry = pending_retry()
+    if retry and datetime.now(timezone.utc) >= datetime.fromisoformat(retry["at"]):
+        in_background(run_daily, "retry")
         return
     hh, mm = (int(x) for x in settings.autopilot_run_at.split(":"))
     now = datetime.now(local_tz())

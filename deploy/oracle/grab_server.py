@@ -124,7 +124,10 @@ def main() -> int:
     image = compute.list_images(comp, operating_system="Canonical Ubuntu", operating_system_version="24.04",
                                 shape="VM.Standard.A1.Flex", sort_by="TIMECREATED", sort_order="DESC").data[0]
 
-    for ocpus, mem in SHAPES:
+    # One launch per run, alternating sizes: a second launch in the same run is always refused
+    # as "too many requests", so the smaller size was never really tried.
+    slot = (int(time.time()) // 600) % len(SHAPES)
+    for ocpus, mem in SHAPES[slot:slot + 1]:
         try:
             inst = compute.launch_instance(oci.core.models.LaunchInstanceDetails(
                 compartment_id=comp, availability_domain=ad, display_name=NAME, shape="VM.Standard.A1.Flex",
